@@ -23,6 +23,9 @@ struct CaptureFeature {
     var imageData: Data?
     var imageSize: CGSize
     var result: OCRResult
+    /// Per-line native-look colors sampled from the frame, parallel to
+    /// `result.lines`. nil entries fall back to the chip styling.
+    var styles = [OverlayLineStyle?]()
   }
 
   struct TranslationCacheKey: Hashable, Sendable {
@@ -233,6 +236,10 @@ struct CaptureFeature {
               overlayFrame = state.$overlayFrame,
               excludedWindowIDs = state.excludedWindowIDs
             ] send in
+              // Hash of the last fully processed frame; an unchanged frame
+              // skips OCR + translation outright (the overlay already shows
+              // the right lines). Reset on failure so recovery reprocesses.
+              var lastFrameHash: Int?
               while !Task.isCancelled {
                 let snapshot = settings.wrappedValue
                 let frame = overlayFrame.wrappedValue
@@ -244,13 +251,23 @@ struct CaptureFeature {
                   try await runCapture(
                     settings: snapshot,
                     overlayFrame: frame,
-                    excludedWindowIDs: excludedWindowIDs
+                    excludedWindowIDs: excludedWindowIDs,
+                    previousFrameHash: lastFrameHash
                   )
                 }
-                if case .failure(let error) = result {
+                switch result {
+                case .success(let outcome):
+                  if let capture = outcome.capture {
+                    lastFrameHash = outcome.frameHash
+                    await send(.captureResponse(.success(capture)))
+                  }
+                  // nil capture = frame unchanged since the last processed
+                  // tick; nothing to update, nothing to send.
+                case .failure(let error):
+                  lastFrameHash = nil
                   Log.capture.error("Live tick failed: \(error.localizedDescription, privacy: .public)")
+                  await send(.captureResponse(.failure(error)))
                 }
-                await send(.captureResponse(result))
                 try await clock.sleep(for: .seconds(snapshot.capture.interval))
               }
             }
@@ -351,6 +368,10 @@ struct CaptureFeature {
       )
       let cached = sameLanguage ? line.text : cache[key]
 
+      // Freshly sampled every tick — the pixels behind a line can change
+      // (window moved, theme switched) even when its text didn't.
+      let style = index < capture.styles.count ? capture.styles[index] : nil
+
       var overlayLine: OverlayLine
       if var bucket = reused[line.text], let recycled = bucket.popLast() {
         overlayLine = recycled
@@ -358,6 +379,7 @@ struct CaptureFeature {
         overlayLine.rowCount = line.rowCount
         overlayLine.isVerticalBlock = line.isVerticalBlock
         overlayLine.verticalCharScale = line.verticalCharScale
+        overlayLine.style = style
         if let cached {
           overlayLine.translated = cached
         }
@@ -368,6 +390,7 @@ struct CaptureFeature {
           box: line.boundingBoxNormalized,
           sourceText: line.text,
           translated: cached,
+          style: style,
           rowCount: line.rowCount,
           isVerticalBlock: line.isVerticalBlock,
           verticalCharScale: line.verticalCharScale
@@ -445,8 +468,9 @@ struct CaptureFeature {
   private func runCapture(
     settings: AppSettings,
     overlayFrame: OverlayFrame,
-    excludedWindowIDs: [CGWindowID]
-  ) async throws -> LiveCapture {
+    excludedWindowIDs: [CGWindowID],
+    previousFrameHash: Int?
+  ) async throws -> (capture: LiveCapture?, frameHash: Int?) {
     // The live overlay is always placed over a region while running, so capture
     // that region (excluding our own windows via the bundle id below).
     //
@@ -465,15 +489,47 @@ struct CaptureFeature {
         Bundle.main.bundleIdentifier
       )
     }
+    // OCR (and everything after it) is the expensive part of a tick; skip it
+    // when the frame's pixels haven't changed since the last processed tick.
+    let frameHash = frameHash(of: image)
+    if let frameHash, frameHash == previousFrameHash {
+      return (nil, frameHash)
+    }
     let result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
       try await ocr.recognizeText(image, settings.languages.source)
     }
+    // Native-look colors per line, sampled while the frame is still in hand.
+    let styles = LineStyleSampler.styles(for: result.lines, in: image)
     // Only carry the screenshot when Window mode needs it for the backdrop.
     let needsImage = settings.overlay.liveMode == .window
-    return LiveCapture(
+    let capture = LiveCapture(
       imageData: needsImage ? image.pngData : nil,
       imageSize: CGSize(width: image.width, height: image.height),
-      result: result
+      result: result,
+      styles: styles
     )
+    return (capture, frameHash)
+  }
+
+  /// A cheap content hash of the frame: every 4th 8-byte word of the raw
+  /// bitmap plus its length. Any visible change (text spans hundreds of
+  /// contiguous bytes per row) lands on sampled words; a change smaller than a
+  /// few pixels can theoretically slip through, which is acceptable for a
+  /// translation overlay. Returns nil when the bytes are unavailable — the
+  /// caller then always processes the tick.
+  private func frameHash(of image: CGImage) -> Int? {
+    guard let cfData = image.dataProvider?.data else { return nil }
+    let data = cfData as Data
+    var hasher = Hasher()
+    hasher.combine(data.count)
+    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+      let words = raw.bindMemory(to: UInt64.self)
+      var index = 0
+      while index < words.count {
+        hasher.combine(words[index])
+        index += 4
+      }
+    }
+    return hasher.finalize()
   }
 }

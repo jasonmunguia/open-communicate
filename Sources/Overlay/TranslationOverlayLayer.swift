@@ -84,7 +84,18 @@ struct TranslationOverlayLayer: View {
 
   @ViewBuilder
   private func background(for line: OverlayLine, cornerRadius: CGFloat, label: some View) -> some View {
-    if glass {
+    if let style = line.style {
+      // Native look: the box is filled with the color sampled around the
+      // original text and the translation drawn in the sampled glyph color —
+      // on a flat UI background it reads as if typed there. A near-square
+      // corner keeps the fill invisible against the matching background.
+      label
+        .foregroundStyle(Color(red: style.text.red, green: style.text.green, blue: style.text.blue))
+        .background(
+          Color(red: style.background.red, green: style.background.green, blue: style.background.blue),
+          in: RoundedRectangle(cornerRadius: 3, style: .continuous)
+        )
+    } else if glass {
       label
         .foregroundStyle(line.translated == nil ? .secondary : .primary)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))

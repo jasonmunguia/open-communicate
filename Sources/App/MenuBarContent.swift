@@ -57,7 +57,13 @@ struct MenuBarContent: View {
         // Settings window's picker — the two stay in sync automatically.
         // Source stays on Auto (per-line detection); change it in Settings.
         Picker("", selection: Binding($settings.languages.target)) {
-          ForEach(store.targetLanguages) { language in
+          ForEach(pinnedTargets) { language in
+            Text(language.displayName).tag(language)
+          }
+          if !pinnedTargets.isEmpty, !unpinnedTargets.isEmpty {
+            Divider()
+          }
+          ForEach(unpinnedTargets) { language in
             Text(language.displayName).tag(language)
           }
         }
@@ -69,6 +75,32 @@ struct MenuBarContent: View {
       .padding(.horizontal, 12)
       .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
+  }
+
+  /// Jason's three working languages, pinned to the top of the popover picker
+  /// in this order. Matched against language/script/region components because
+  /// the installed list carries maximal identifiers (e.g. "en-Latn-US").
+  private static let pinMatchers: [(language: String, script: String?, region: String?)] = [
+    ("en", nil, "US"), // English (US)
+    ("es", nil, "ES"), // Spanish (Spain)
+    ("zh", "Hans", nil), // Chinese Simplified (Mandarin)
+  ]
+
+  private var pinnedTargets: [Language] {
+    Self.pinMatchers.compactMap { matcher in
+      store.targetLanguages.first { candidate in
+        let language = candidate.localeLanguage
+        guard language.languageCode?.identifier == matcher.language else { return false }
+        if let script = matcher.script, language.script?.identifier != script { return false }
+        if let region = matcher.region, language.region?.identifier != region { return false }
+        return true
+      }
+    }
+  }
+
+  private var unpinnedTargets: [Language] {
+    let pinned = pinnedTargets
+    return store.targetLanguages.filter { !pinned.contains($0) }
   }
 
   private var header: some View {

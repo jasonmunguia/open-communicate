@@ -103,12 +103,10 @@ struct OverlayView: View {
 
 // MARK: - LiveHandle
 
-/// Always-present control that toggles Live. It carries colour while Live is on
-/// (a pulsing red dot + red-tinted glass) and goes monochrome when off.
+/// Always-present control that toggles Live. A static red dot marks Live on;
+/// everything goes monochrome when off. Deliberately unanimated — a pulsing
+/// red indicator over content Jason is reading pulled the eye every cycle.
 private struct LiveHandle: View {
-
-  // MARK: Internal
-
   let isLive: Bool
   let action: () -> Void
 
@@ -118,28 +116,17 @@ private struct LiveHandle: View {
         Circle()
           .fill(isLive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
           .frame(width: 7, height: 7)
-          .opacity(isLive && pulse ? 0.35 : 1)
-          .animation(
-            isLive ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default,
-            value: pulse
-          )
         Text("LIVE")
           .font(.system(size: 10, weight: .bold, design: .rounded))
           .foregroundStyle(isLive ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
       }
       .padding(.horizontal, 7)
       .padding(.vertical, 3)
-      .glassEffect(.regular.tint(isLive ? .red : nil), in: Capsule())
+      .glassEffect(.regular, in: Capsule())
     }
     .buttonStyle(.plain)
-    .onAppear { pulse = true }
     .help(isLive ? "Live translation on — click to pause" : "Live translation off — click to resume")
   }
-
-  // MARK: Private
-
-  @State private var pulse = false
-
 }
 
 // MARK: - MoveHandle
