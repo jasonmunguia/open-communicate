@@ -73,6 +73,7 @@ struct CaptureFeature {
     case copyTranslationRequested
     case dismissOverlay
     case selectRegionRequested
+    case fullScreenOverlayRequested
     case liveSelectRequested
     case overlayPlaced(CGRect)
     case setExcludedWindowIDs([CGWindowID])
@@ -119,6 +120,27 @@ struct CaptureFeature {
           .run { _ in
             guard let target = await regionSelector.selectRegion(initialMode: .region) else { return }
             await regionResult.present(target)
+          }
+        )
+
+      case .fullScreenOverlayRequested:
+        // One-tap full-screen translate: place the live overlay over the whole
+        // main display with no selection step. Reuses the exact overlayPlaced
+        // path a manual selection takes, so live capture, OCR, and translation
+        // behave identically. Full-screen only makes sense with the in-place
+        // display (a detached window mirroring the whole screen is useless),
+        // so the live mode is switched here; the segmented picker reflects it.
+        state.$settings.withLock { $0.overlay.liveMode = .inPlace }
+        return .merge(
+          warmUpVision(),
+          .run { send in
+            // NSScreen is main-actor AppKit state; extract just the frame
+            // (a Sendable CGRect) before hopping back.
+            let frame = await MainActor.run {
+              (NSScreen.main ?? NSScreen.screens.first)?.frame
+            }
+            guard let frame else { return }
+            await send(.overlayPlaced(frame))
           }
         )
 

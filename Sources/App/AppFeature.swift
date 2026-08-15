@@ -8,6 +8,9 @@ struct AppFeature {
     var capture = CaptureFeature.State()
     var settingsScreen = SettingsFeature.State()
     var canCheckForUpdates = false
+    /// Target languages installed on this Mac, for the popover's quick picker.
+    /// Loaded once in `task`, the same way SettingsFeature loads its lists.
+    var targetLanguages = [Language]()
 
     @Shared(.settings) var settings
   }
@@ -21,9 +24,11 @@ struct AppFeature {
     case setLiveMode(OverlayLiveMode)
     case canCheckForUpdatesChanged(Bool)
     case checkForUpdatesTapped
+    case targetLanguagesLoaded([Language])
   }
 
   @Dependency(\.globalShortcuts) var globalShortcuts
+  @Dependency(\.languageCatalog) var languageCatalog
   @Dependency(\.overlay) var overlay
   @Dependency(\.updater) var updater
 
@@ -44,6 +49,13 @@ struct AppFeature {
 
       case .task:
         return .merge(
+          .run { [languageCatalog] send in
+            // Same load SettingsFeature.task does: the target list is every
+            // language Apple Translation supports on this device (no OCR
+            // intersection — that only constrains the source side).
+            let target = await languageCatalog.supported(intersectedWithOCR: false)
+            await send(.targetLanguagesLoaded(target))
+          },
           .run { send in
             for await event in globalShortcuts.events() {
               switch event {
@@ -115,6 +127,10 @@ struct AppFeature {
 
       case .checkForUpdatesTapped:
         return .run { [updater] _ in updater.checkForUpdates() }
+
+      case .targetLanguagesLoaded(let languages):
+        state.targetLanguages = languages
+        return .none
       }
     }
   }
