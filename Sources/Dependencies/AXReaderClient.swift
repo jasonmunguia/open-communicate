@@ -64,11 +64,29 @@ struct AXReaderClient {
   var releaseAllBridges: @Sendable () async -> Void
 }
 
+// MARK: - AXSourcePolicy
+
+/// Apps whose AX tree is known to describe rather than display, so they are
+/// pinned to OCR without probing. Catalyst (UIKit-on-Mac) apps compose
+/// VoiceOver announcements on their row containers by design, which is what
+/// made WhatsApp render "Message from …, 1:43 PM, Received in …" instead of
+/// the visible messages. Data-driven: add bundle ids here as they turn up.
+enum AXSourcePolicy {
+  static let forcedOCR: Set<String> = [
+    "net.whatsapp.WhatsApp",
+  ]
+
+  static func isForcedOCR(_ bundleID: String) -> Bool {
+    forcedOCR.contains(bundleID)
+  }
+}
+
 // MARK: - AXVerdictMemory
 
 /// Session memory of the per-app AX-vs-OCR decision. Once an app is judged
 /// (AX tree rich enough vs. the OCR pass), the verdict sticks for the app
-/// session so ticks don't pay for double reads.
+/// session — keyed by bundle id, so focus changes, window-set changes, and
+/// which app happens to be frontmost never reset it.
 actor AXVerdictMemory {
   static let shared = AXVerdictMemory()
 
@@ -76,13 +94,24 @@ actor AXVerdictMemory {
   /// PIDs where AXManualAccessibility was set — Electron apps that currently
   /// believe a screen reader is attached; released when no longer needed.
   private var bridgedPIDs = Set<pid_t>()
+  /// Apps whose decision has been logged once this session.
+  private var logged = Set<String>()
 
   func verdict(for bundleID: String) -> Bool? {
-    verdicts[bundleID]
+    // The policy override wins over anything probing could conclude.
+    if AXSourcePolicy.isForcedOCR(bundleID) { return false }
+    return verdicts[bundleID]
   }
 
   func set(_ useAX: Bool, for bundleID: String) {
+    guard !AXSourcePolicy.isForcedOCR(bundleID) else { return }
     verdicts[bundleID] = useAX
+  }
+
+  /// True the first time an app's decision is reported — keeps the Console
+  /// line to one per app per session instead of one per tick.
+  func shouldLogDecision(for bundleID: String) -> Bool {
+    logged.insert(bundleID).inserted
   }
 
   func noteBridged(_ pid: pid_t) {
@@ -293,6 +322,15 @@ private func readTree(pid: pid_t, bundleID: String, region: CGRect) -> AXReadRes
 
   _ = visit(app, depth: 0, context: &context)
 
+  // Final safety net: nothing announcement-shaped reaches the renderer, no
+  // matter which attribute or code path produced it.
+  let beforeFilter = context.visible.count
+  context.visible.removeAll { looksLikeAnnouncement($0.text) }
+  context.offscreen.removeAll { looksLikeAnnouncement($0) }
+  if context.visible.count < beforeFilter {
+    context.rejectedAnnouncements += beforeFilter - context.visible.count
+  }
+
   guard !context.visible.isEmpty || !context.offscreen.isEmpty else { return nil }
   // Tree order roughly follows the document; sorting by position makes line
   // identity stable across ticks (the renderer reuses lines by text).
@@ -354,8 +392,11 @@ private func visit(_ element: AXUIElement, depth: Int, context: inout WalkContex
     !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   else { return descendantYielded }
 
-  // Composed announcements only ever arrive through the fallback attributes.
-  if isFallback, looksLikeAnnouncement(text) {
+  // Announcement grammar is rejected wherever it comes from. Catalyst apps
+  // put composed strings in AXValue too, so gating this on the fallback
+  // attributes (as v6 did) let them straight through — that is why WhatsApp
+  // still rendered announcements after the v6 demotion shipped.
+  if looksLikeAnnouncement(text) {
     context.rejectedAnnouncements += 1
     return descendantYielded
   }

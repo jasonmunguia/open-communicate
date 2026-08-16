@@ -807,6 +807,16 @@ struct CaptureFeature {
     } else {
       nil
     }
+    if
+      let targetApp,
+      let knownVerdict,
+      await AXVerdictMemory.shared.shouldLogDecision(for: targetApp.bundleID)
+    {
+      let reason = AXSourcePolicy.isForcedOCR(targetApp.bundleID) ? "policy override" : "session verdict"
+      Log.capture.info(
+        "Text source \(targetApp.bundleID, privacy: .public): \(knownVerdict ? "AX" : "OCR", privacy: .public) (\(reason, privacy: .public))"
+      )
+    }
     if knownVerdict == true, let axResult = await axReader.readLines(overlayFrame.rect) {
       if axResult.isAnnouncementHeavy {
         // The tree describes rather than displays (composed screen-reader
