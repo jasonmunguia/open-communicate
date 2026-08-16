@@ -54,6 +54,12 @@ struct AXWindowInfo: Sendable, Equatable {
   var bundleID: String
   var normalizedFrame: CGRect
   var order: Int
+  /// CoreGraphics window number — the stable identity used to decide which
+  /// windows DOM mode owns, so ownership is per WINDOW rather than per app.
+  var windowID: CGWindowID = 0
+  /// Absolute frame in CG space (top-left origin), for correlating against a
+  /// browser's AppleScript window list.
+  var frame: CGRect = .zero
 }
 
 // MARK: - AXReaderClient
@@ -163,7 +169,9 @@ extension AXReaderClient: DependencyKey {
             width: window.frame.width / cgRegion.width,
             height: window.frame.height / cgRegion.height
           ),
-          order: index
+          order: index,
+          windowID: window.windowID,
+          frame: window.frame
         )
       }
     },
@@ -240,7 +248,7 @@ private enum AXTrust {
 /// Every normal-level window intersecting the region, front-to-back. Our own
 /// overlay windows are excluded by pid; tiny windows (shadow helpers, status
 /// popovers) are ignored so they can't claim screen area.
-private func windowsIntersecting(_ region: CGRect) -> [(pid: pid_t, bundleID: String, frame: CGRect)] {
+private func windowsIntersecting(_ region: CGRect) -> [(pid: pid_t, bundleID: String, frame: CGRect, windowID: CGWindowID)] {
   guard
     let windows = CGWindowListCopyWindowInfo(
       [.optionOnScreenOnly, .excludeDesktopElements],
@@ -248,7 +256,7 @@ private func windowsIntersecting(_ region: CGRect) -> [(pid: pid_t, bundleID: St
     ) as? [[String: Any]]
   else { return [] }
   let ownPID = ProcessInfo.processInfo.processIdentifier
-  var result = [(pid: pid_t, bundleID: String, frame: CGRect)]()
+  var result = [(pid: pid_t, bundleID: String, frame: CGRect, windowID: CGWindowID)]()
   // CGWindowList returns front-to-back already.
   for window in windows {
     guard
@@ -264,7 +272,8 @@ private func windowsIntersecting(_ region: CGRect) -> [(pid: pid_t, bundleID: St
     )
     guard frame.width >= 120, frame.height >= 80, frame.intersects(region) else { continue }
     let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid.\(pid)"
-    result.append((pid, bundleID, frame))
+    let number = window[kCGWindowNumber as String] as? CGWindowID ?? 0
+    result.append((pid, bundleID, frame, number))
     if result.count >= 12 { break }
   }
   return result

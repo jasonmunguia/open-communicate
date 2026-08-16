@@ -209,8 +209,11 @@ struct CaptureFeature {
           .cancel(id: CancelID.preTranslate),
           .cancel(id: CancelID.background),
           .run { [browserBridge] _ in
+            // Exact revert per tab: each translated window restores its own
+            // originals, so two windows never stomp each other's state.
+            let tabs = await DOMOwnership.shared.ownedTabs()
             await DOMOwnership.shared.releaseAll()
-            for bundleID in ownedOnDismiss { await browserBridge.revert(bundleID) }
+            for tab in tabs { await browserBridge.revert(tab.bundleID, tab.windowIndex) }
           },
           // Electron apps we bridged think a screen reader is attached; the
           // session is over, so let them drop screen-reader mode.
@@ -356,16 +359,49 @@ struct CaptureFeature {
                 let target = snapshot.languages.target
                 let strategy = snapshot.translation.strategy
 
-                for bundleID in visibleChromiumBundleIDs() where !unavailable.contains(bundleID) {
-                  guard await browserBridge.isDirty(bundleID) else { continue }
+                // Every VISIBLE window of every running Chromium browser, each
+                // translated through its own window handle so we reach the tab
+                // the user is actually looking at in that window.
+                let onScreen = visibleChromiumWindows()
+                var scriptingWindows = [String: [BrowserWindowRef]]()
+                for bundleID in Set(onScreen.map(\.bundleID)) where !unavailable.contains(bundleID) {
+                  scriptingWindows[bundleID] = await browserBridge.listWindows(bundleID)
+                }
+
+                for screenWindow in onScreen where !unavailable.contains(screenWindow.bundleID) {
+                  // Correlate the on-screen window with the browser's own
+                  // window list by frame. Arc can expose fewer windows to
+                  // AppleScript than exist visually; an unreachable window is
+                  // NOT claimed, so the overlay covers it instead.
+                  let refs = scriptingWindows[screenWindow.bundleID] ?? []
+                  let onScreenFrame: CGRect = screenWindow.frame
+                  guard let ref = refs.first(where: { candidate in
+                    matchesWindowFrame(candidate, onScreenFrame)
+                  }) else {
+                    await DOMOwnership.shared.release(windowID: screenWindow.windowID)
+                    Log.capture.notice(
+                      "DOM mode: \(screenWindow.bundleID, privacy: .public) window \(screenWindow.windowID, privacy: .public) not reachable via scripting (\(refs.count, privacy: .public) exposed) — overlay will cover it"
+                    )
+                    continue
+                  }
+                  let bundleID = screenWindow.bundleID
+                  let windowIndex = ref.index
+                  let tabKey = "\(bundleID)#\(windowIndex)"
+
+                  guard await browserBridge.isDirty(bundleID, windowIndex) else { continue }
                   let started = CFAbsoluteTimeGetCurrent()
-                  guard let page = await browserBridge.collect(bundleID, 400) else {
+                  guard let page = await browserBridge.collect(bundleID, windowIndex, 400) else {
                     unavailable.insert(bundleID)
                     await DOMOwnership.shared.markUnavailable(bundleID)
                     await send(.domUnavailable(bundleID: bundleID))
                     continue
                   }
-                  await DOMOwnership.shared.claim(bundleID)
+                  await DOMOwnership.shared.claim(
+                    windowID: screenWindow.windowID, bundleID: bundleID, windowIndex: windowIndex
+                  )
+                  Log.capture.notice(
+                    "DOM pass \(tabKey, privacy: .public) window \(screenWindow.windowID, privacy: .public): \(page.nodes.count, privacy: .public) new nodes"
+                  )
                   guard !page.nodes.isEmpty else { continue }
 
                   // Viewport first: what he is reading paints before the rest.
@@ -403,25 +439,31 @@ struct CaptureFeature {
                   // Translation meanwhile. Either way the shared cache above
                   // has already absorbed every warm hit.
                   let pairKey = "\(snapshot.languages.source.code)->\(target.code)"
-                  var engine = await browserBridge.engineStatus(bundleID)
+                  var engine = await browserBridge.engineStatus(bundleID, windowIndex)
                   if engine.supported, engine.state == "idle" || engine.availability == "unknown" {
                     await browserBridge.engineProbe(
                       bundleID,
+                      windowIndex,
                       shortCode(snapshot.languages.source.isAuto ? Language.defaultSource : snapshot.languages.source),
                       shortCode(target)
                     )
                     try? await clock.sleep(for: .milliseconds(250))
-                    engine = await browserBridge.engineStatus(bundleID)
+                    engine = await browserBridge.engineStatus(bundleID, windowIndex)
                   }
-                  if engine.needsGesture, !promptedPairs.contains(pairKey), engine.state != "dismissed" {
-                    promptedPairs.insert(pairKey)
+                  // Per TAB and pair: the card may only appear on a tab we
+                  // are actually translating, and "Not now" on one tab must
+                  // not silence a different tab.
+                  let promptKey = "\(tabKey)|\(pairKey)"
+                  if engine.needsGesture, !promptedPairs.contains(promptKey), engine.state != "dismissed" {
+                    promptedPairs.insert(promptKey)
                     let shown = await browserBridge.enginePrompt(
                       bundleID,
+                      windowIndex,
                       shortCode(snapshot.languages.source.isAuto ? Language.defaultSource : snapshot.languages.source),
                       shortCode(target),
                       target.displayName
                     )
-                    Log.capture.info(
+                    Log.capture.notice(
                       "Browser engine for \(pairKey, privacy: .public): model \(engine.availability, privacy: .public), enablement card \(shown ? "shown" : "suppressed", privacy: .public)"
                     )
                   }
@@ -429,7 +471,7 @@ struct CaptureFeature {
                   // Cache hits land immediately — this is the instant-switch
                   // contract, identical to the overlay's.
                   if !ready.isEmpty {
-                    _ = await browserBridge.apply(bundleID, ready)
+                    _ = await browserBridge.apply(bundleID, windowIndex, ready)
                   }
                   guard !pending.isEmpty else {
                     if !ready.isEmpty {
@@ -474,16 +516,16 @@ struct CaptureFeature {
                   // write them straight into the page.
                   if engine.ready {
                     let work = pending.map { (id: $0.node.id, text: $0.node.text) }
-                    if await browserBridge.engineTranslate(bundleID, work) {
+                    if await browserBridge.engineTranslate(bundleID, windowIndex, work) {
                       var job = BrowserEngineJob(done: false)
                       let deadline = CFAbsoluteTimeGetCurrent() + 30
                       while !job.done, CFAbsoluteTimeGetCurrent() < deadline, !Task.isCancelled {
                         try await clock.sleep(for: .milliseconds(150))
-                        job = await browserBridge.engineJob(bundleID)
+                        job = await browserBridge.engineJob(bundleID, windowIndex)
                       }
                       // AUTO-BENCHMARK: his single click produces the
                       // head-to-head number without him doing anything else.
-                      Log.capture.info(
+                      Log.capture.notice(
                         "ENGINE benchmark [browser] \(pairKey, privacy: .public): \(job.applied, privacy: .public)/\(job.total, privacy: .public) nodes, \(job.chars, privacy: .public) chars in \(job.ms, privacy: .public)ms = \(String(format: "%.0f", job.charsPerSecond), privacy: .public) chars/s (Apple baseline ~130)"
                       )
                       // Feed the shared cache so the next visit is instant on
@@ -540,7 +582,7 @@ struct CaptureFeature {
                           }
                           let now = CFAbsoluteTimeGetCurrent()
                           if flushBuffer.count >= 8 || now - lastFlush > 0.4 {
-                            _ = await browserBridge.apply(bundleID, flushBuffer)
+                            _ = await browserBridge.apply(bundleID, windowIndex, flushBuffer)
                             if firstPaintMs == nil { firstPaintMs = (now - started) * 1000 }
                             flushBuffer.removeAll(keepingCapacity: true)
                             lastFlush = now
@@ -557,13 +599,13 @@ struct CaptureFeature {
                   }
 
                   if !flushBuffer.isEmpty {
-                    _ = await browserBridge.apply(bundleID, flushBuffer)
+                    _ = await browserBridge.apply(bundleID, windowIndex, flushBuffer)
                     if firstPaintMs == nil {
                       firstPaintMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
                     }
                   }
                   if let firstPaintMs {
-                    Log.capture.info(
+                    Log.capture.notice(
                       "DOM first paint \(String(format: "%.0f", firstPaintMs), privacy: .public)ms, \(fresh.count, privacy: .public) nodes"
                     )
                   }
@@ -680,7 +722,7 @@ struct CaptureFeature {
                     excludedWindowIDs: excludedWindowIDs,
                     previousFrameHash: lastFrameHash,
                     styleMemo: styleMemo,
-                    domOwnedBrowsers: await DOMOwnership.shared.ownedBrowsers()
+                    domOwnedWindows: await DOMOwnership.shared.ownedWindowIDs()
                   )
                 }
                 switch result {
@@ -720,8 +762,9 @@ struct CaptureFeature {
             .run { [axReader] _ in await axReader.releaseAllBridges() },
             // Never leave a half-translated page behind.
             .run { [browserBridge] _ in
+              let tabs = await DOMOwnership.shared.ownedTabs()
               await DOMOwnership.shared.releaseAll()
-              for bundleID in ownedBrowsers { await browserBridge.revert(bundleID) }
+              for tab in tabs { await browserBridge.revert(tab.bundleID, tab.windowIndex) }
             }
           )
         }
@@ -734,8 +777,9 @@ struct CaptureFeature {
           state.domOwnedBrowsers = []
           return .merge(
             .run { [browserBridge] _ in
+              let tabs = await DOMOwnership.shared.ownedTabs()
               await DOMOwnership.shared.releaseAll()
-              for bundleID in owned { await browserBridge.revert(bundleID) }
+              for tab in tabs { await browserBridge.revert(tab.bundleID, tab.windowIndex) }
             },
             .send(.retranslateVisible)
           )
@@ -775,7 +819,7 @@ struct CaptureFeature {
           let lineCount = state.overlayLines.count
           let elapsed = (CFAbsoluteTimeGetCurrent() - (state.targetPickedAt ?? 0)) * 1000
           let formatted = String(format: "%.1f", elapsed)
-          Log.translation.info(
+          Log.translation.notice(
             "Target switch: \(cacheHits, privacy: .public)/\(lineCount, privacy: .public) lines painted from cache in \(formatted, privacy: .public)ms"
           )
           state.targetPickedAt = nil
@@ -836,7 +880,7 @@ struct CaptureFeature {
       case .domPageTranslated(let bundleID, let nodes, let ms):
         state.domOwnedBrowsers.insert(bundleID)
         state.domUnavailable.remove(bundleID)
-        Log.capture.info(
+        Log.capture.notice(
           "DOM mode \(bundleID, privacy: .public): \(nodes, privacy: .public) nodes translated in \(String(format: "%.0f", ms), privacy: .public)ms"
         )
         return .none
@@ -951,7 +995,7 @@ struct CaptureFeature {
         state.successfulTargets.insert(key.target)
         if let pickedAt = state.targetPickedAt {
           let elapsed = (CFAbsoluteTimeGetCurrent() - pickedAt) * 1000
-          Log.translation.info(
+          Log.translation.notice(
             "First engine line painted \(String(format: "%.0f", elapsed), privacy: .public)ms after target pick"
           )
           state.targetPickedAt = nil
@@ -1199,7 +1243,7 @@ struct CaptureFeature {
     excludedWindowIDs: [CGWindowID],
     previousFrameHash: Int?,
     styleMemo: [StyleMemoKey: OverlayLineStyle?],
-    domOwnedBrowsers: Set<String>
+    domOwnedWindows: Set<CGWindowID>
   ) async throws -> TickOutcome {
     let tickStart = CFAbsoluteTimeGetCurrent()
     // The live overlay is always placed over a region while running, so capture
@@ -1267,11 +1311,14 @@ struct CaptureFeature {
     // translated in pixels: that would double-translate and ghost. Browser
     // windows owned by DOM mode are marked covered, so neither the AX pass
     // nor OCR contributes anything inside them.
-    for window in windows where domOwnedBrowsers.contains(window.bundleID) {
+    for window in windows where domOwnedWindows.contains(window.windowID) {
       axCoveredAreas.append(window.normalizedFrame)
     }
+    let domOwnedBundles = Set(
+      windows.filter { domOwnedWindows.contains($0.windowID) }.map(\.bundleID)
+    )
 
-    for bundleID in appOrder where !domOwnedBrowsers.contains(bundleID) {
+    for bundleID in appOrder where !domOwnedBundles.contains(bundleID) {
       guard axAppCount < 3 else { break }
       guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
       guard await AXVerdictMemory.shared.verdict(for: bundleID) == true else { continue }
@@ -1279,7 +1326,7 @@ struct CaptureFeature {
       if axResult.isAnnouncementHeavy {
         await AXVerdictMemory.shared.set(false, for: bundleID)
         await axReader.releaseBridge(front.pid)
-        Log.capture.info(
+        Log.capture.notice(
           "AX demoted to OCR for \(bundleID, privacy: .public): announcement-heavy tree (\(axResult.announcementCount, privacy: .public) rejected vs \(axResult.acceptedCount, privacy: .public) accepted)"
         )
         continue
@@ -1340,7 +1387,7 @@ struct CaptureFeature {
       lines.append(contentsOf: LineMerger.merge(ocrLines, pixelSize: framePixelSize))
 
       // Judge any app still unjudged, using this OCR pass as the yardstick.
-      for bundleID in appOrder.prefix(3) where !domOwnedBrowsers.contains(bundleID) {
+      for bundleID in appOrder.prefix(3) where !domOwnedBundles.contains(bundleID) {
         guard await AXVerdictMemory.shared.verdict(for: bundleID) == nil else { continue }
         guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
         guard let axResult = await axReader.readApp(front.pid, bundleID, overlayFrame.rect) else { continue }
@@ -1356,7 +1403,7 @@ struct CaptureFeature {
         if !useAX {
           await axReader.releaseBridge(front.pid)
         }
-        Log.capture.info(
+        Log.capture.notice(
           "AX verdict for \(bundleID, privacy: .public): \(useAX ? "AX" : "OCR", privacy: .public) (ax=\(axResult.visibleChars, privacy: .public) ocr=\(ocrCharsInWindows, privacy: .public) chars, announcements=\(axResult.announcementCount, privacy: .public))"
         )
       }
@@ -1369,7 +1416,7 @@ struct CaptureFeature {
         await AXVerdictMemory.shared.shouldLogDecision(for: bundleID)
       else { continue }
       let reason = AXSourcePolicy.isForcedOCR(bundleID) ? "policy override" : "session verdict"
-      Log.capture.info(
+      Log.capture.notice(
         "Text source \(bundleID, privacy: .public): \(verdict ? "AX" : "OCR", privacy: .public) (\(reason, privacy: .public))"
       )
     }
@@ -1403,7 +1450,7 @@ struct CaptureFeature {
     }
 
     let sampleMs = (CFAbsoluteTimeGetCurrent() - sampleStart) * 1000
-    Log.capture.info(
+    Log.capture.notice(
       "Tick \(usedAX ? "AX" : "OCR", privacy: .public): capture \(String(format: "%.0f", captureMs), privacy: .public)ms + text \(String(format: "%.0f", textMs), privacy: .public)ms + sample \(String(format: "%.0f", sampleMs), privacy: .public)ms = \(String(format: "%.0f", captureMs + textMs + sampleMs), privacy: .public)ms for \(result.lines.count, privacy: .public) lines"
     )
 
@@ -1412,7 +1459,7 @@ struct CaptureFeature {
     // number for the erase path.
     let erasedCount = styles.reduce(0) { $0 + ($1?.erased == true ? 1 : 0) }
     if !styles.isEmpty {
-      Log.capture.info(
+      Log.capture.notice(
         "Erase coverage: \(erasedCount, privacy: .public)/\(styles.count, privacy: .public) lines erased, \(styles.count - erasedCount, privacy: .public) dropped"
       )
     }
@@ -1503,6 +1550,46 @@ struct CaptureFeature {
   /// ("es-ES" -> "es"); Apple Translation keeps the full identifier.
   private func shortCode(_ language: Language) -> String {
     language.localeLanguage.languageCode?.identifier ?? String(language.code.prefix(2))
+  }
+
+  /// Whether a scripting window and an on-screen window are the same window.
+  /// Frames come from two different subsystems, so a few points of slack.
+  private func matchesWindowFrame(_ candidate: BrowserWindowRef, _ frame: CGRect) -> Bool {
+    guard candidate.reachable else { return false }
+    let dx: CGFloat = abs(candidate.frame.minX - frame.minX)
+    let dy: CGFloat = abs(candidate.frame.minY - frame.minY)
+    let dw: CGFloat = abs(candidate.frame.width - frame.width)
+    return dx <= 6 && dy <= 6 && dw <= 6
+  }
+
+  /// Visible Chromium windows right now: bundle id, window number, and frame
+  /// in CG space. DOM mode works per WINDOW — a browser window that is
+  /// minimised, on another Space, or simply not on screen must not consume
+  /// the translation pipe, which is a global ~130 chars/s resource.
+  private func visibleChromiumWindows() -> [(bundleID: String, windowID: CGWindowID, frame: CGRect)] {
+    guard
+      let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements],
+        kCGNullWindowID
+      ) as? [[String: Any]]
+    else { return [] }
+    var result = [(bundleID: String, windowID: CGWindowID, frame: CGRect)]()
+    for window in windows {
+      guard
+        let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+        let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+        let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+        ChromiumBrowsers.isSupported(bundleID),
+        let bounds = window[kCGWindowBounds as String] as? [String: CGFloat]
+      else { continue }
+      let frame = CGRect(
+        x: bounds["X"] ?? 0, y: bounds["Y"] ?? 0,
+        width: bounds["Width"] ?? 0, height: bounds["Height"] ?? 0
+      )
+      guard frame.width >= 200, frame.height >= 150 else { continue }
+      result.append((bundleID, window[kCGWindowNumber as String] as? CGWindowID ?? 0, frame))
+    }
+    return result
   }
 
   /// Chromium browsers with a visible window right now — the apps DOM mode

@@ -24,7 +24,7 @@ extension TranslationCacheStoreClient: DependencyKey {
         let data = try? Data(contentsOf: url),
         let cache = try? JSONDecoder().decode([CaptureFeature.TranslationCacheKey: String].self, from: data)
       else { return [:] }
-      Log.translation.info("Loaded \(cache.count, privacy: .public) cached translations from disk")
+      Log.translation.notice("Loaded \(cache.count, privacy: .public) cached translations from disk")
       return cache
     },
     save: { cache in

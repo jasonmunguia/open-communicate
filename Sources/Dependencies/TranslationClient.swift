@@ -77,12 +77,12 @@ private actor WarmSessionPool {
         sessions[evicted] = nil
       }
       let elapsed = start.duration(to: .now)
-      Log.translation.info(
+      Log.translation.notice(
         "Warmed \(key, privacy: .public) in \(elapsed.loggedSeconds, privacy: .public)s (pool \(self.order.count, privacy: .public))"
       )
     } catch {
       session.cancel()
-      Log.translation.info(
+      Log.translation.notice(
         "Warm-up \(key, privacy: .public) failed (model likely not installed): \(error.localizedDescription, privacy: .public)"
       )
     }

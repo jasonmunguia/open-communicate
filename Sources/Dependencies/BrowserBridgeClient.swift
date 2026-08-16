@@ -23,6 +23,20 @@ struct BrowserPage: Equatable, Sendable {
   var nodes: [BrowserTextNode]
 }
 
+// MARK: - BrowserWindowRef
+
+/// One window as the browser's own scripting bridge sees it. `index` is the
+/// position in the app's window list — the handle every command targets, so a
+/// command reaches the tab the user is actually looking at in THAT window
+/// rather than whatever happens to be frontmost.
+struct BrowserWindowRef: Equatable, Sendable {
+  var index: Int
+  /// Window frame in CG space (top-left origin), used to correlate the
+  /// scripting window with the on-screen window inventory.
+  var frame: CGRect
+  var reachable: Bool
+}
+
 // MARK: - BrowserEngineStatus
 
 /// State of the browser's own on-device Translator for the current pair.
@@ -75,35 +89,42 @@ struct BrowserEngineJob: Equatable, Sendable {
 struct BrowserBridgeClient {
   /// Text nodes not yet owned by the runtime, viewport first. Installs the
   /// runtime on first call.
-  var collect: @Sendable (_ bundleID: String, _ limit: Int) async -> BrowserPage?
+  var collect: @Sendable (_ bundleID: String, _ window: Int, _ limit: Int) async -> BrowserPage?
   /// Writes translations into their nodes, preserving markup and surrounding
   /// whitespace. Returns how many landed.
-  var apply: @Sendable (_ bundleID: String, _ translations: [Int: String]) async -> Int = { _, _ in 0 }
+  var apply: @Sendable (_ bundleID: String, _ window: Int, _ translations: [Int: String]) async -> Int = { _, _, _ in 0 }
   /// Restores every original string and forgets them. Exact by construction:
   /// the runtime kept the original text, not a re-translation.
-  var revert: @Sendable (_ bundleID: String) async -> Void
+  var revert: @Sendable (_ bundleID: String, _ window: Int) async -> Void
   /// Whether the page changed since the last collect (scroll, SPA re-render,
   /// lazy load), so a pass only runs when there is something to do.
-  var isDirty: @Sendable (_ bundleID: String) async -> Bool = { _ in false }
+  var isDirty: @Sendable (_ bundleID: String, _ window: Int) async -> Bool = { _, _ in false }
 
   /// Kick off an availability probe for the pair (async in the page).
-  var engineProbe: @Sendable (_ bundleID: String, _ source: String, _ target: String) async -> Void
+  var engineProbe: @Sendable (_ bundleID: String, _ window: Int, _ source: String, _ target: String) async -> Void
   /// Current engine state — polled, because Chromium's execute cannot await.
-  var engineStatus: @Sendable (_ bundleID: String) async -> BrowserEngineStatus = { _ in .init() }
+  var engineStatus: @Sendable (_ bundleID: String, _ window: Int) async -> BrowserEngineStatus = { _, _ in .init() }
   /// Show the one-time enablement card. Its button click is the user gesture
   /// the model download requires.
   var enginePrompt: @Sendable (
     _ bundleID: String,
+    _ window: Int,
     _ source: String,
     _ target: String,
     _ language: String
-  ) async -> Bool = { _, _, _, _ in false }
+  ) async -> Bool = { _, _, _, _, _ in false }
   /// Start an in-page translation run with the browser engine.
-  var engineTranslate: @Sendable (_ bundleID: String, _ work: [(id: Int, text: String)]) async -> Bool = { _, _ in
-    false
-  }
+  var engineTranslate: @Sendable (
+    _ bundleID: String,
+    _ window: Int,
+    _ work: [(id: Int, text: String)]
+  ) async -> Bool = { _, _, _ in false }
   /// Poll the running engine job.
-  var engineJob: @Sendable (_ bundleID: String) async -> BrowserEngineJob = { _ in .init() }
+  var engineJob: @Sendable (_ bundleID: String, _ window: Int) async -> BrowserEngineJob = { _, _ in .init() }
+  /// Every window the browser's scripting bridge exposes, with its frame.
+  /// Windows visible on screen but ABSENT here cannot be reached and must be
+  /// left to the overlay.
+  var listWindows: @Sendable (_ bundleID: String) async -> [BrowserWindowRef] = { _ in [] }
 }
 
 extension DependencyValues {
@@ -139,29 +160,39 @@ enum ChromiumBrowsers {
 actor DOMOwnership {
   static let shared = DOMOwnership()
 
-  private var owned = Set<String>()
+  /// Windows translated in-page, keyed by CoreGraphics window number so
+  /// ownership is per WINDOW: two windows of the same browser can be in
+  /// different states, and the overlay excludes exactly the ones DOM mode
+  /// actually reached.
+  private var owned = [CGWindowID: (bundleID: String, windowIndex: Int)]()
   private var unavailable = Set<String>()
 
-  func claim(_ bundleID: String) {
-    owned.insert(bundleID)
+  func claim(windowID: CGWindowID, bundleID: String, windowIndex: Int) {
+    owned[windowID] = (bundleID, windowIndex)
     unavailable.remove(bundleID)
   }
 
   func markUnavailable(_ bundleID: String) {
     unavailable.insert(bundleID)
-    owned.remove(bundleID)
+    for (id, entry) in owned where entry.bundleID == bundleID { owned[id] = nil }
   }
 
-  func release(_ bundleID: String) {
-    owned.remove(bundleID)
+  func release(windowID: CGWindowID) {
+    owned[windowID] = nil
   }
 
   func releaseAll() {
     owned.removeAll()
   }
 
-  func ownedBrowsers() -> Set<String> {
-    owned
+  /// Window numbers the overlay must not paint.
+  func ownedWindowIDs() -> Set<CGWindowID> {
+    Set(owned.keys)
+  }
+
+  /// Everything to revert: one entry per translated tab.
+  func ownedTabs() -> [(bundleID: String, windowIndex: Int)] {
+    Array(owned.values)
   }
 
   func isUnavailable(_ bundleID: String) -> Bool {
@@ -173,9 +204,9 @@ actor DOMOwnership {
 
 extension BrowserBridgeClient: DependencyKey {
   static let liveValue = BrowserBridgeClient(
-    collect: { bundleID, limit in
+    collect: { bundleID, window, limit in
       guard
-        let output = await BrowserRuntime.run(bundleID: bundleID, command: "collect", limit: limit),
+        let output = await BrowserRuntime.run(bundleID: bundleID, command: "collect", limit: limit, windowIndex: window),
         let data = output.data(using: .utf8),
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         json["ok"] as? Bool == true
@@ -195,7 +226,7 @@ extension BrowserBridgeClient: DependencyKey {
         nodes: nodes
       )
     },
-    apply: { bundleID, translations in
+    apply: { bundleID, window, translations in
       guard !translations.isEmpty else { return 0 }
       let pairs = translations.map { ["i": $0.key, "x": $0.value] }
       guard
@@ -204,32 +235,35 @@ extension BrowserBridgeClient: DependencyKey {
         let output = await BrowserRuntime.run(
           bundleID: bundleID,
           command: "apply",
-          payload: payloadString
+          payload: payloadString,
+          windowIndex: window
         ),
         let data = output.data(using: .utf8),
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { return 0 }
       return json["applied"] as? Int ?? 0
     },
-    revert: { bundleID in
-      _ = await BrowserRuntime.run(bundleID: bundleID, command: "revert")
+    revert: { bundleID, window in
+      _ = await BrowserRuntime.run(bundleID: bundleID, command: "revert", windowIndex: window)
     },
-    isDirty: { bundleID in
+    isDirty: { bundleID, window in
       guard
-        let output = await BrowserRuntime.run(bundleID: bundleID, command: "status"),
+        let output = await BrowserRuntime.run(bundleID: bundleID, command: "status", windowIndex: window),
         let data = output.data(using: .utf8),
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { return true }
       // No runtime installed yet reads as dirty: there is work to do.
       return (json["dirty"] as? Bool) ?? true
     },
-    engineProbe: { bundleID, source, target in
+    engineProbe: { bundleID, window, source, target in
       let payload = "{\"source\":\"\(source)\",\"target\":\"\(target)\"}"
-      _ = await BrowserRuntime.run(bundleID: bundleID, command: "engineProbe", payload: payload)
+      _ = await BrowserRuntime.run(
+        bundleID: bundleID, command: "engineProbe", payload: payload, windowIndex: window
+      )
     },
-    engineStatus: { bundleID in
+    engineStatus: { bundleID, window in
       guard
-        let output = await BrowserRuntime.run(bundleID: bundleID, command: "engineStatus"),
+        let output = await BrowserRuntime.run(bundleID: bundleID, command: "engineStatus", windowIndex: window),
         let data = output.data(using: .utf8),
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { return BrowserEngineStatus() }
@@ -242,32 +276,34 @@ extension BrowserBridgeClient: DependencyKey {
         error: json["error"] as? String
       )
     },
-    enginePrompt: { bundleID, source, target, language in
+    enginePrompt: { bundleID, window, source, target, language in
       let escapedLanguage = language.replacingOccurrences(of: "\"", with: "")
       let payload = "{\"source\":\"\(source)\",\"target\":\"\(target)\",\"language\":\"\(escapedLanguage)\"}"
       guard
-        let output = await BrowserRuntime.run(bundleID: bundleID, command: "enginePrompt", payload: payload),
+        let output = await BrowserRuntime.run(
+          bundleID: bundleID, command: "enginePrompt", payload: payload, windowIndex: window
+        ),
         let data = output.data(using: .utf8),
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { return false }
       return json["shown"] as? Bool ?? false
     },
-    engineTranslate: { bundleID, work in
+    engineTranslate: { bundleID, window, work in
       let items = work.map { ["i": $0.id, "t": $0.text] as [String: Any] }
       guard
         let payload = try? JSONSerialization.data(withJSONObject: items),
         let payloadString = String(data: payload, encoding: .utf8),
         let output = await BrowserRuntime.run(
-          bundleID: bundleID, command: "engineTranslate", payload: payloadString
+          bundleID: bundleID, command: "engineTranslate", payload: payloadString, windowIndex: window
         ),
         let data = output.data(using: .utf8),
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { return false }
       return json["started"] as? Bool ?? false
     },
-    engineJob: { bundleID in
+    engineJob: { bundleID, window in
       guard
-        let output = await BrowserRuntime.run(bundleID: bundleID, command: "engineJob"),
+        let output = await BrowserRuntime.run(bundleID: bundleID, command: "engineJob", windowIndex: window),
         let data = output.data(using: .utf8),
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let job = json["job"] as? [String: Any]
@@ -285,6 +321,9 @@ extension BrowserBridgeClient: DependencyKey {
         ms: job["ms"] as? Int ?? 0,
         results: results
       )
+    },
+    listWindows: { bundleID in
+      await BrowserRuntime.listWindows(bundleID: bundleID)
     }
   )
 }
@@ -296,11 +335,53 @@ extension BrowserBridgeClient: DependencyKey {
 /// no escaping games are needed for large scripts.
 private enum BrowserRuntime {
 
+  /// Every window the browser's scripting bridge exposes. Pure JXA — no page
+  /// injection — so it is safe to call on a browser we may not translate.
+  static func listWindows(bundleID: String) async -> [BrowserWindowRef] {
+    guard let appName = ChromiumBrowsers.byBundleID[bundleID] else { return [] }
+    let host = """
+    var app = Application(\(jsonQuoted(appName)));
+    if (!app.running()) { throw new Error('not running'); }
+    var out = [];
+    var ws = app.windows;
+    for (var i = 0; i < ws.length; i++) {
+      try {
+        var b = ws[i].bounds();
+        out.push({ index: i, x: b.x, y: b.y, w: b.width, h: b.height, ok: true });
+      } catch (e) {
+        out.push({ index: i, ok: false });
+      }
+    }
+    JSON.stringify(out);
+    """
+    guard
+      let output = await withCheckedContinuation({ (continuation: CheckedContinuation<String?, Never>) in
+        DispatchQueue.global(qos: .userInitiated).async {
+          continuation.resume(returning: runHost(host))
+        }
+      }),
+      let data = output.data(using: .utf8),
+      let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+    else { return [] }
+    return entries.compactMap { entry in
+      guard let index = entry["index"] as? Int else { return nil }
+      let ok = entry["ok"] as? Bool ?? false
+      let frame = CGRect(
+        x: entry["x"] as? CGFloat ?? 0,
+        y: entry["y"] as? CGFloat ?? 0,
+        width: entry["w"] as? CGFloat ?? 0,
+        height: entry["h"] as? CGFloat ?? 0
+      )
+      return BrowserWindowRef(index: index, frame: frame, reachable: ok)
+    }
+  }
+
   static func run(
     bundleID: String,
     command: String,
     payload: String = "[]",
-    limit: Int = 400
+    limit: Int = 400,
+    windowIndex: Int = 0
   ) async -> String? {
     guard let appName = ChromiumBrowsers.byBundleID[bundleID] else { return nil }
     guard let template = source else { return nil }
@@ -312,7 +393,9 @@ private enum BrowserRuntime {
 
     return await withCheckedContinuation { continuation in
       DispatchQueue.global(qos: .userInitiated).async {
-        continuation.resume(returning: execute(script: script, appName: appName))
+        continuation.resume(
+          returning: execute(script: script, appName: appName, windowIndex: windowIndex)
+        )
       }
     }
   }
@@ -331,7 +414,7 @@ private enum BrowserRuntime {
     return text
   }()
 
-  private static func execute(script: String, appName: String) -> String? {
+  private static func execute(script: String, appName: String, windowIndex: Int) -> String? {
     let directory = FileManager.default.temporaryDirectory
     let jsURL = directory.appendingPathComponent("sc-payload-\(UUID().uuidString).js")
     let jxaURL = directory.appendingPathComponent("sc-host-\(UUID().uuidString).js")
@@ -352,12 +435,27 @@ private enum BrowserRuntime {
     var app = Application(\(jsonQuoted(appName)));
     if (!app.running()) { throw new Error('not running'); }
     var windows = app.windows;
-    if (windows.length === 0) { throw new Error('no window'); }
-    var result = windows[0].activeTab.execute({ javascript: payload });
+    if (windows.length <= \(windowIndex)) { throw new Error('window out of range'); }
+    // The tab the user is looking at IN THIS WINDOW. Targeting windows[0]
+    // translated whichever tab happened to be frontmost, which is how a
+    // Google Meet tab got translated while the visible Spanish page did not.
+    var result = windows[\(windowIndex)].activeTab.execute({ javascript: payload });
     result;
     """
     guard (try? host.write(to: jxaURL, atomically: true, encoding: .utf8)) != nil else { return nil }
+    return runScriptFile(jxaURL, describing: appName)
+  }
 
+  /// Runs a JXA source string with no payload file (used by listWindows).
+  private static func runHost(_ host: String) -> String? {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("sc-list-\(UUID().uuidString).js")
+    defer { try? FileManager.default.removeItem(at: url) }
+    guard (try? host.write(to: url, atomically: true, encoding: .utf8)) != nil else { return nil }
+    return runScriptFile(url, describing: "window list")
+  }
+
+  private static func runScriptFile(_ jxaURL: URL, describing appName: String) -> String? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = ["-l", "JavaScript", jxaURL.path]
