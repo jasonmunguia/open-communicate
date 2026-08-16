@@ -348,6 +348,9 @@ struct CaptureFeature {
             ] send in
               var cache = seedCache
               var unavailable = Set<String>()
+              // One prompt per pair per session: if he dismisses it we fall
+              // back to Apple silently rather than nagging.
+              var promptedPairs = Set<String>()
               while !Task.isCancelled {
                 let snapshot = settings.wrappedValue
                 let target = snapshot.languages.target
@@ -390,6 +393,37 @@ struct CaptureFeature {
                     } else {
                       pending.append((node, source, key))
                     }
+                  }
+
+                  // ENGINE SELECTION. The browser's own on-device translator,
+                  // when its model is present, avoids the app round trip
+                  // entirely. It is probed once per pair; if it needs the
+                  // one-time download it can only be started by a real user
+                  // gesture, so we show the enablement card once and use Apple
+                  // Translation meanwhile. Either way the shared cache above
+                  // has already absorbed every warm hit.
+                  let pairKey = "\(snapshot.languages.source.code)->\(target.code)"
+                  var engine = await browserBridge.engineStatus(bundleID)
+                  if engine.supported, engine.state == "idle" || engine.availability == "unknown" {
+                    await browserBridge.engineProbe(
+                      bundleID,
+                      shortCode(snapshot.languages.source.isAuto ? Language.defaultSource : snapshot.languages.source),
+                      shortCode(target)
+                    )
+                    try? await clock.sleep(for: .milliseconds(250))
+                    engine = await browserBridge.engineStatus(bundleID)
+                  }
+                  if engine.needsGesture, !promptedPairs.contains(pairKey), engine.state != "dismissed" {
+                    promptedPairs.insert(pairKey)
+                    let shown = await browserBridge.enginePrompt(
+                      bundleID,
+                      shortCode(snapshot.languages.source.isAuto ? Language.defaultSource : snapshot.languages.source),
+                      shortCode(target),
+                      target.displayName
+                    )
+                    Log.capture.info(
+                      "Browser engine for \(pairKey, privacy: .public): model \(engine.availability, privacy: .public), enablement card \(shown ? "shown" : "suppressed", privacy: .public)"
+                    )
                   }
 
                   // Cache hits land immediately — this is the instant-switch
@@ -436,6 +470,42 @@ struct CaptureFeature {
                   // into the page as they stream rather than at the end, and
                   // viewport nodes go first. The page fills in from the top
                   // instead of sitting untranslated and then blinking.
+                  // Engine path: hand the misses to the browser and let it
+                  // write them straight into the page.
+                  if engine.ready {
+                    let work = pending.map { (id: $0.node.id, text: $0.node.text) }
+                    if await browserBridge.engineTranslate(bundleID, work) {
+                      var job = BrowserEngineJob(done: false)
+                      let deadline = CFAbsoluteTimeGetCurrent() + 30
+                      while !job.done, CFAbsoluteTimeGetCurrent() < deadline, !Task.isCancelled {
+                        try await clock.sleep(for: .milliseconds(150))
+                        job = await browserBridge.engineJob(bundleID)
+                      }
+                      // AUTO-BENCHMARK: his single click produces the
+                      // head-to-head number without him doing anything else.
+                      Log.capture.info(
+                        "ENGINE benchmark [browser] \(pairKey, privacy: .public): \(job.applied, privacy: .public)/\(job.total, privacy: .public) nodes, \(job.chars, privacy: .public) chars in \(job.ms, privacy: .public)ms = \(String(format: "%.0f", job.charsPerSecond), privacy: .public) chars/s (Apple baseline ~130)"
+                      )
+                      // Feed the shared cache so the next visit is instant on
+                      // either engine.
+                      var delta = [TranslationCacheKey: String]()
+                      for item in pending {
+                        if let translated = job.results[item.node.text] {
+                          cache[item.key] = translated
+                          delta[item.key] = translated
+                        }
+                      }
+                      if !delta.isEmpty { await send(.domCacheUpdate(delta)) }
+                      await send(.domPageTranslated(
+                        bundleID: bundleID,
+                        nodes: ready.count + job.applied,
+                        ms: (CFAbsoluteTimeGetCurrent() - started) * 1000
+                      ))
+                      continue
+                    }
+                    Log.capture.error("Browser engine reported ready but refused the job — using Apple Translation")
+                  }
+
                   let viewportIDs = Set(ordered.filter(\.inViewport).map(\.id))
                   var fresh = [Int: String]()
                   var cacheDelta = [TranslationCacheKey: String]()
@@ -1427,6 +1497,12 @@ struct CaptureFeature {
       hasher.combine(Int(bounds["Height"] ?? 0))
     }
     return hasher.finalize()
+  }
+
+  /// BCP-47 down to the base language code the browser engine expects
+  /// ("es-ES" -> "es"); Apple Translation keeps the full identifier.
+  private func shortCode(_ language: Language) -> String {
+    language.localeLanguage.languageCode?.identifier ?? String(language.code.prefix(2))
   }
 
   /// Chromium browsers with a visible window right now — the apps DOM mode
