@@ -36,23 +36,43 @@ struct TranslationOverlayLayer: View {
       {
         let w = max(1, bbox.width * size.width)
         let h = max(1, bbox.height * size.height)
-        let lineHeight = max(1, line.box.height * size.height / CGFloat(max(1, line.rowCount)))
-        let blurRadius = min(24, max(3, lineHeight * 0.6))
-        let feather = min(14, max(3, lineHeight * 0.35))
-        Image(nsImage: nsImage)
-          .resizable()
-          .interpolation(.medium)
-          .frame(width: w, height: h)
-          .blur(radius: blurRadius)
-          .mask(
-            Rectangle()
-              .fill(.black)
-              .padding(feather)
-              .blur(radius: feather)
-          )
-          .frame(width: w, height: h)
-          .position(x: bbox.midX * size.width, y: bbox.midY * size.height)
-          .allowsHitTesting(false)
+        if style.erased {
+          // Content-aware reconstruction: background pixels are untouched
+          // captures, glyphs already filled — composite as-is, 1px feather
+          // at the border only.
+          Image(nsImage: nsImage)
+            .resizable()
+            .interpolation(.medium)
+            .frame(width: w, height: h)
+            .mask(
+              Rectangle()
+                .fill(.black)
+                .padding(1)
+                .blur(radius: 1)
+            )
+            .frame(width: w, height: h)
+            .position(x: bbox.midX * size.width, y: bbox.midY * size.height)
+            .allowsHitTesting(false)
+        } else {
+          // Blur fallback for busy backgrounds where glyph separation failed.
+          let lineHeight = max(1, line.box.height * size.height / CGFloat(max(1, line.rowCount)))
+          let blurRadius = min(24, max(3, lineHeight * 0.6))
+          let feather = min(14, max(3, lineHeight * 0.35))
+          Image(nsImage: nsImage)
+            .resizable()
+            .interpolation(.medium)
+            .frame(width: w, height: h)
+            .blur(radius: blurRadius)
+            .mask(
+              Rectangle()
+                .fill(.black)
+                .padding(feather)
+                .blur(radius: feather)
+            )
+            .frame(width: w, height: h)
+            .position(x: bbox.midX * size.width, y: bbox.midY * size.height)
+            .allowsHitTesting(false)
+        }
       }
     }
   }

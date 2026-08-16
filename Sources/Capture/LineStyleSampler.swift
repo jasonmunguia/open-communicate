@@ -123,44 +123,46 @@ enum LineStyleSampler {
       green: strokes.reduce(0) { $0 + $1.g } / k,
       blue: strokes.reduce(0) { $0 + $1.b } / k
     )
+    // The raw stroke sample (pre-fallback) drives glyph masking for the erase.
+    let rawGlyph = (r: text.red, g: text.green, b: text.blue)
     // Anti-aliasing pulls the sampled stroke color toward the background; when
     // the separation is weak, black/white by background luminance reads better.
     if abs(text.luminance - background.luminance) < contrastFloor {
       text = background.luminance > 0.5 ? .black : .white
     }
 
-    // Backdrop: the line's own pixels, expanded past the glyphs so the
-    // renderer's blur + feather zone lies outside the text and blends into
-    // the true surroundings with no visible boundary.
+    // Backdrop: prefer a TRUE glyph erase — reconstruct the patch with the
+    // letters removed and every background pixel untouched. Fall back to a
+    // plain crop (renderer blurs it) only when glyph/background separation is
+    // too weak to classify (busy photos).
     var backdrop: Data?
     var backdropBox: CGRect?
-    let blurPad = min(48, max(6, box.height * 0.6))
-    let blurRect = box.insetBy(dx: -blurPad, dy: -blurPad)
+    var erased = false
+    let patchPad: CGFloat = min(48, max(6, box.height * 0.6))
+    let patchRect = box.insetBy(dx: -patchPad, dy: -patchPad)
       .intersection(CGRect(x: 0, y: 0, width: width, height: height))
-    if blurRect.width >= 4, blurRect.height >= 4, let blurCrop = image.cropping(to: blurRect) {
-      let downscale = min(1, backdropMaxHeight / blurRect.height)
-      let bw = max(8, Int(blurRect.width * downscale))
-      let bh = max(8, Int(blurRect.height * downscale))
+    if patchRect.width >= 4, patchRect.height >= 4, let patchCrop = image.cropping(to: patchRect) {
       if
-        let space = CGColorSpace(name: CGColorSpace.sRGB),
-        let backdropContext = CGContext(
-          data: nil,
-          width: bw,
-          height: bh,
-          bitsPerComponent: 8,
-          bytesPerRow: bw * 4,
-          space: space,
-          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        distance(rawGlyph, from: mean) >= eraseSeparationFloor,
+        let reconstructed = erasedPatch(
+          crop: patchCrop,
+          rect: patchRect,
+          box: box,
+          glyph: rawGlyph,
+          background: mean
         )
       {
-        backdropContext.interpolationQuality = .medium
-        backdropContext.draw(blurCrop, in: CGRect(x: 0, y: 0, width: bw, height: bh))
-        backdrop = backdropContext.makeImage()?.pngData
+        backdrop = reconstructed
+        erased = true
+      } else if let plain = plainPatch(crop: patchCrop, rect: patchRect) {
+        backdrop = plain
+      }
+      if backdrop != nil {
         backdropBox = CGRect(
-          x: blurRect.minX / width,
-          y: blurRect.minY / height,
-          width: blurRect.width / width,
-          height: blurRect.height / height
+          x: patchRect.minX / width,
+          y: patchRect.minY / height,
+          width: patchRect.width / width,
+          height: patchRect.height / height
         )
       }
     }
@@ -169,7 +171,195 @@ enum LineStyleSampler {
       background: background,
       text: text,
       backdrop: backdrop,
-      backdropBox: backdropBox
+      backdropBox: backdropBox,
+      erased: erased
+    )
+  }
+
+  /// Squared-distance floor between glyph and background colors below which
+  /// classification is untrustworthy and the blur fallback is used.
+  private static let eraseSeparationFloor = 0.03
+
+  /// Plain downsampled crop for the blur-fallback path.
+  private static func plainPatch(crop: CGImage, rect: CGRect) -> Data? {
+    let downscale = min(1, backdropMaxHeight / rect.height)
+    let w = max(8, Int(rect.width * downscale))
+    let h = max(8, Int(rect.height * downscale))
+    guard let context = rgbaContext(width: w, height: h) else { return nil }
+    context.interpolationQuality = .medium
+    context.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return context.makeImage()?.pngData
+  }
+
+  /// Content-aware glyph erase: classify glyph pixels by nearest color
+  /// centroid (glyph vs background), dilate 1px for anti-aliased fringes,
+  /// then fill masked pixels from an 8px-tile grid of local unmasked means,
+  /// bilinearly interpolated so gradients and soft textures reconstruct
+  /// smoothly. Unmasked pixels are byte-identical to the capture — on a solid
+  /// background the result is indistinguishable from native.
+  private static func erasedPatch(
+    crop: CGImage,
+    rect: CGRect,
+    box: CGRect,
+    glyph: (r: Double, g: Double, b: Double),
+    background: (r: Double, g: Double, b: Double)
+  ) -> Data? {
+    // Near-full-resolution: the untouched pixels must match the screen.
+    var scale = min(1, erasePatchMaxHeight / rect.height)
+    let projected = rect.width * scale * rect.height * scale
+    if projected > erasePatchMaxPixels {
+      scale *= (erasePatchMaxPixels / projected).squareRoot()
+    }
+    let w = max(8, Int(rect.width * scale))
+    let h = max(8, Int(rect.height * scale))
+    guard let context = rgbaContext(width: w, height: h) else { return nil }
+    context.interpolationQuality = .medium
+    context.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+    guard let base = context.data else { return nil }
+    let px = base.bindMemory(to: UInt8.self, capacity: w * h * 4)
+
+    // Glyphs live only inside the text box (+2px margin) mapped into patch
+    // coordinates; everything outside stays untouched by construction.
+    let sx = CGFloat(w) / rect.width
+    let sy = CGFloat(h) / rect.height
+    let ix0 = max(0, Int((box.minX - rect.minX) * sx) - 2)
+    let ix1 = min(w, Int((box.maxX - rect.minX) * sx) + 2)
+    let iy0 = max(0, Int((box.minY - rect.minY) * sy) - 2)
+    let iy1 = min(h, Int((box.maxY - rect.minY) * sy) + 2)
+    guard ix1 > ix0, iy1 > iy0 else { return nil }
+
+    // 1) Classify by nearest centroid.
+    var mask = [Bool](repeating: false, count: w * h)
+    var maskedCount = 0
+    for y in iy0 ..< iy1 {
+      for x in ix0 ..< ix1 {
+        let offset = (y * w + x) * 4
+        let r = Double(px[offset]) / 255
+        let g = Double(px[offset + 1]) / 255
+        let b = Double(px[offset + 2]) / 255
+        let dGlyph = distance((r, g, b), from: glyph)
+        let dBackground = distance((r, g, b), from: background)
+        if dGlyph < dBackground {
+          mask[y * w + x] = true
+          maskedCount += 1
+        }
+      }
+    }
+    // Sanity: a plausible text zone is a few percent strokes; near-zero means
+    // nothing to erase, most-of-zone means the classification is wrong.
+    let fraction = Double(maskedCount) / Double(max(1, (ix1 - ix0) * (iy1 - iy0)))
+    guard fraction > 0.005, fraction < 0.65 else { return nil }
+
+    // 2) Dilate 1px to catch anti-aliased fringes.
+    var dilated = mask
+    for y in iy0 ..< iy1 {
+      for x in ix0 ..< ix1 where mask[y * w + x] {
+        if x > 0 { dilated[y * w + x - 1] = true }
+        if x < w - 1 { dilated[y * w + x + 1] = true }
+        if y > 0 { dilated[(y - 1) * w + x] = true }
+        if y < h - 1 { dilated[(y + 1) * w + x] = true }
+      }
+    }
+
+    // 3) Local background estimate: 8px tile grid, mean of unmasked pixels.
+    let tile = 8
+    let tw = (w + tile - 1) / tile
+    let th = (h + tile - 1) / tile
+    var sums = [Double](repeating: 0, count: tw * th * 3)
+    var counts = [Int](repeating: 0, count: tw * th)
+    for y in 0 ..< h {
+      for x in 0 ..< w where !dilated[y * w + x] {
+        let t = (y / tile) * tw + x / tile
+        let offset = (y * w + x) * 4
+        sums[t * 3] += Double(px[offset])
+        sums[t * 3 + 1] += Double(px[offset + 1])
+        sums[t * 3 + 2] += Double(px[offset + 2])
+        counts[t] += 1
+      }
+    }
+    var tileColor = [Double](repeating: 0, count: tw * th * 3)
+    var tileValid = [Bool](repeating: false, count: tw * th)
+    for t in 0 ..< tw * th where counts[t] > 0 {
+      tileColor[t * 3] = sums[t * 3] / Double(counts[t])
+      tileColor[t * 3 + 1] = sums[t * 3 + 1] / Double(counts[t])
+      tileColor[t * 3 + 2] = sums[t * 3 + 2] / Double(counts[t])
+      tileValid[t] = true
+    }
+    // Fully masked tiles borrow from valid neighbors (bold glyphs can own a
+    // whole tile); anything still empty falls back to the global background.
+    for _ in 0 ..< 3 {
+      var changed = false
+      for ty in 0 ..< th {
+        for tx in 0 ..< tw {
+          let t = ty * tw + tx
+          guard !tileValid[t] else { continue }
+          var acc = (r: 0.0, g: 0.0, b: 0.0)
+          var neighbors = 0
+          for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = tx + dx
+            let ny = ty + dy
+            guard nx >= 0, nx < tw, ny >= 0, ny < th, tileValid[ny * tw + nx] else { continue }
+            let u = (ny * tw + nx) * 3
+            acc.r += tileColor[u]; acc.g += tileColor[u + 1]; acc.b += tileColor[u + 2]
+            neighbors += 1
+          }
+          if neighbors > 0 {
+            tileColor[t * 3] = acc.r / Double(neighbors)
+            tileColor[t * 3 + 1] = acc.g / Double(neighbors)
+            tileColor[t * 3 + 2] = acc.b / Double(neighbors)
+            tileValid[t] = true
+            changed = true
+          }
+        }
+      }
+      if !changed { break }
+    }
+    for t in 0 ..< tw * th where !tileValid[t] {
+      tileColor[t * 3] = background.r * 255
+      tileColor[t * 3 + 1] = background.g * 255
+      tileColor[t * 3 + 2] = background.b * 255
+    }
+
+    // 4) Fill masked pixels: bilinear interpolation between tile centers.
+    for y in iy0 ..< iy1 {
+      for x in ix0 ..< ix1 where dilated[y * w + x] {
+        let fx = (Double(x) - Double(tile) / 2) / Double(tile)
+        let fy = (Double(y) - Double(tile) / 2) / Double(tile)
+        let tx0 = min(tw - 1, max(0, Int(fx.rounded(.down))))
+        let ty0 = min(th - 1, max(0, Int(fy.rounded(.down))))
+        let tx1 = min(tw - 1, tx0 + 1)
+        let ty1 = min(th - 1, ty0 + 1)
+        let ax = min(1, max(0, fx - Double(tx0)))
+        let ay = min(1, max(0, fy - Double(ty0)))
+        let offset = (y * w + x) * 4
+        for channel in 0 ..< 3 {
+          let c00 = tileColor[(ty0 * tw + tx0) * 3 + channel]
+          let c10 = tileColor[(ty0 * tw + tx1) * 3 + channel]
+          let c01 = tileColor[(ty1 * tw + tx0) * 3 + channel]
+          let c11 = tileColor[(ty1 * tw + tx1) * 3 + channel]
+          let top = c00 + (c10 - c00) * ax
+          let bottom = c01 + (c11 - c01) * ax
+          px[offset + channel] = UInt8(min(255, max(0, top + (bottom - top) * ay)))
+        }
+        px[offset + 3] = 255
+      }
+    }
+    return context.makeImage()?.pngData
+  }
+
+  private static let erasePatchMaxHeight: CGFloat = 160
+  private static let erasePatchMaxPixels: CGFloat = 300_000
+
+  private static func rgbaContext(width: Int, height: Int) -> CGContext? {
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    return CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: width * 4,
+      space: space,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     )
   }
 

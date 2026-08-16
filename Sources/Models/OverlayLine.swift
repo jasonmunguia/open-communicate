@@ -21,19 +21,22 @@ struct LineColor: Equatable, Sendable {
 
 // MARK: - OverlayLineStyle
 
-/// Native-look rendering data for one line: a backdrop crop of the line's own
-/// pixels (the renderer blurs + feathers it over the original glyphs, so any
-/// background texture survives — no flat-box artifact) plus a
-/// contrast-appropriate text color from glyph analysis.
+/// Native-look rendering data for one line: a backdrop patch of the line's
+/// own pixels plus a contrast-appropriate text color from glyph analysis.
 struct OverlayLineStyle: Equatable, Sendable {
   /// Ring-mean background color — retained for text-contrast fallback.
   var background: LineColor
   var text: LineColor
-  /// PNG of the captured pixels around the line (expanded past the glyphs),
-  /// downsampled — the blur-inpainting source.
+  /// PNG of the captured pixels around the line (expanded past the glyphs).
+  /// When `erased` is true the glyphs were removed by content-aware
+  /// reconstruction and the renderer composites it as-is; when false it is a
+  /// plain crop the renderer must blur (busy-background fallback).
   var backdrop: Data?
   /// Where `backdrop` maps on the frame (normalized, top-left origin).
   var backdropBox: CGRect?
+  /// True when the backdrop is a glyph-erased reconstruction — background
+  /// pixels untouched, letters filled from local surroundings.
+  var erased = false
 }
 
 // MARK: - OverlayLine
