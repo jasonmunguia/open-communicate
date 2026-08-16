@@ -33,7 +33,10 @@ enum LineStyleSampler {
   /// it the glyph sample is distrusted and black/white is used instead.
   private static let contrastFloor = 0.28
 
-  private static func style(for line: OCRResult.Line, in image: CGImage) -> OverlayLineStyle? {
+  /// Single-line sampling — exposed so the capture loop can re-sample only the
+  /// lines whose text or frame actually changed and reuse memoized styles for
+  /// the rest.
+  static func style(for line: OCRResult.Line, in image: CGImage) -> OverlayLineStyle? {
     let width = CGFloat(image.width)
     let height = CGFloat(image.height)
     guard width > 0, height > 0 else { return nil }

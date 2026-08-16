@@ -14,7 +14,26 @@ struct CaptureFeature {
   enum CancelID {
     case background
     case live
+    case preTranslate
     case translation
+  }
+
+  /// Memo key for pixel-sampled styles: a line re-samples only when its text
+  /// or (quantized) frame changed since the previous tick.
+  struct StyleMemoKey: Hashable, Sendable {
+    var text: String
+    var x: Int
+    var y: Int
+    var w: Int
+    var h: Int
+
+    init(text: String, box: CGRect) {
+      self.text = text
+      x = Int(box.minX * 1000)
+      y = Int(box.minY * 1000)
+      w = Int(box.width * 1000)
+      h = Int(box.height * 1000)
+    }
   }
 
   /// One live capture: the screenshot (for the Window-mode blurred backdrop)
@@ -26,6 +45,11 @@ struct CaptureFeature {
     /// Per-line native-look colors sampled from the frame, parallel to
     /// `result.lines`. nil entries fall back to the chip styling.
     var styles = [OverlayLineStyle?]()
+    /// Whether the lines came from the AX tree (fast tick) instead of OCR.
+    var usedAX = false
+    /// Text below/outside the fold from the AX tree — warms the translation
+    /// cache so scrolled-in text paints instantly.
+    var offscreenTexts = [String]()
   }
 
   struct TranslationCacheKey: Hashable, Sendable {
@@ -85,6 +109,8 @@ struct CaptureFeature {
     case fullScreenOverlayRequested
     case liveSelectRequested
     case overlayPlaced(CGRect)
+    case preTranslate([String])
+    case cacheWarmed(key: TranslationCacheKey, translated: String)
     case setExcludedWindowIDs([CGWindowID])
     case setLive(Bool)
     case toggleLiveRequested
@@ -94,6 +120,7 @@ struct CaptureFeature {
     case translationResponse(lineID: UUID, key: TranslationCacheKey, translated: String)
   }
 
+  @Dependency(\.axReader) var axReader
   @Dependency(\.continuousClock) var clock
   @Dependency(\.languageDetection) var languageDetection
   @Dependency(\.ocr) var ocr
@@ -120,6 +147,7 @@ struct CaptureFeature {
         return .merge(
           .cancel(id: CancelID.live),
           .cancel(id: CancelID.translation),
+          .cancel(id: CancelID.preTranslate),
           .cancel(id: CancelID.background)
         )
 
@@ -197,7 +225,11 @@ struct CaptureFeature {
         state.isPreparingRecognition = false
         state.lastError = nil
         state.imageSize = capture.imageSize
-        return applyOCRResult(capture, into: &state)
+        let apply = applyOCRResult(capture, into: &state)
+        // AX mode also sees below the fold: warm the cache so text scrolling
+        // in paints from cache instantly instead of translating on arrival.
+        guard !capture.offscreenTexts.isEmpty else { return apply }
+        return .merge(apply, .send(.preTranslate(capture.offscreenTexts)))
 
       case .copyTranslationRequested:
         let text = state.overlayLines
@@ -243,9 +275,16 @@ struct CaptureFeature {
               excludedWindowIDs = state.excludedWindowIDs
             ] send in
               // Hash of the last fully processed frame; an unchanged frame
-              // skips OCR + translation outright (the overlay already shows
+              // skips AX/OCR + translation outright (the overlay already shows
               // the right lines). Reset on failure so recovery reprocesses.
               var lastFrameHash: Int?
+              // Style memo carried across ticks: a line re-samples pixels only
+              // when its text or frame changed (AX mode re-reads cheaply at the
+              // fast tick, and most lines are unchanged between ticks).
+              var styleMemo = [StyleMemoKey: OverlayLineStyle?]()
+              // Whether the current target app is served by AX — drives the
+              // fast tick. Sticky across skipped ticks.
+              var axMode = false
               while !Task.isCancelled {
                 let snapshot = settings.wrappedValue
                 let frame = overlayFrame.wrappedValue
@@ -258,13 +297,16 @@ struct CaptureFeature {
                     settings: snapshot,
                     overlayFrame: frame,
                     excludedWindowIDs: excludedWindowIDs,
-                    previousFrameHash: lastFrameHash
+                    previousFrameHash: lastFrameHash,
+                    styleMemo: styleMemo
                   )
                 }
                 switch result {
                 case .success(let outcome):
+                  styleMemo = outcome.styleMemo
                   if let capture = outcome.capture {
                     lastFrameHash = outcome.frameHash
+                    axMode = capture.usedAX
                     await send(.captureResponse(.success(capture)))
                   }
                   // nil capture = frame unchanged since the last processed
@@ -274,13 +316,21 @@ struct CaptureFeature {
                   Log.capture.error("Live tick failed: \(error.localizedDescription, privacy: .public)")
                   await send(.captureResponse(.failure(error)))
                 }
-                try await clock.sleep(for: .seconds(snapshot.capture.interval))
+                // AX reads cost no recognition, so the tick can run ~4x faster
+                // — scrolled-in text paints almost immediately. OCR mode keeps
+                // the configured interval.
+                let interval = axMode ? min(0.2, snapshot.capture.interval) : snapshot.capture.interval
+                try await clock.sleep(for: .seconds(interval))
               }
             }
             .cancellable(id: CancelID.live, cancelInFlight: true)
           )
         } else {
-          return .merge(.cancel(id: CancelID.live), .cancel(id: CancelID.translation))
+          return .merge(
+            .cancel(id: CancelID.live),
+            .cancel(id: CancelID.translation),
+            .cancel(id: CancelID.preTranslate)
+          )
         }
 
       case .toggleLiveRequested:
@@ -298,6 +348,62 @@ struct CaptureFeature {
           return .send(.dismissOverlay)
         }
         return .send(.overlayPlaced(state.overlayFrame.rect))
+
+      case .preTranslate(let texts):
+        let configured = state.settings.languages.source
+        let targetLanguage = state.settings.languages.target
+        let target = targetLanguage.localeLanguage
+        let strategy = state.settings.translation.strategy
+        let cache = state.translationCache
+
+        // Dedupe, drop what's cached or already in the target language, and
+        // cap the batch so a huge page can't flood the translation daemon.
+        let unique = Array(Set(texts)).prefix(150)
+        let sources = languageDetection.resolveSources(for: Array(unique), configured: configured)
+        var keys = [UUID: TranslationCacheKey]()
+        var groups = [String: (source: Locale.Language, items: [TranslationLine])]()
+        for (index, text) in unique.enumerated() {
+          let source = sources[index].localeLanguage
+          guard source.languageCode != target.languageCode else { continue }
+          let key = TranslationCacheKey(
+            source: source.maximalIdentifier,
+            strategy: strategy,
+            target: targetLanguage.code,
+            text: text
+          )
+          guard cache[key] == nil else { continue }
+          let id = uuid()
+          keys[id] = key
+          groups[source.maximalIdentifier, default: (source, [])].items
+            .append(TranslationLine(id: id, text: text))
+        }
+        guard !groups.isEmpty else { return .none }
+
+        let batches = Array(groups.values)
+        return .run(priority: .utility) { send in
+          // Best-effort warming: failures are silent (a missing source model
+          // below the fold must not banner the overlay), and a newer fold
+          // cancels an older one still in flight.
+          for batch in batches {
+            do {
+              for try await result in translation.translateBatch(batch.items, batch.source, target, strategy) {
+                if let key = keys[result.id] {
+                  await send(.cacheWarmed(key: key, translated: result.text))
+                }
+              }
+            } catch is CancellationError {
+              return
+            } catch {
+              // Silent by design.
+            }
+          }
+        }
+        .cancellable(id: CancelID.preTranslate, cancelInFlight: true)
+
+      case .cacheWarmed(let key, let translated):
+        state.translationCache[key] = translated
+        state.successfulTargets.insert(key.target)
+        return .none
 
       case .translationCompleted:
         state.isTranslating = false
@@ -484,12 +590,19 @@ struct CaptureFeature {
     return .merge(background, translate)
   }
 
+  private struct TickOutcome {
+    var capture: LiveCapture?
+    var frameHash: Int?
+    var styleMemo: [StyleMemoKey: OverlayLineStyle?]
+  }
+
   private func runCapture(
     settings: AppSettings,
     overlayFrame: OverlayFrame,
     excludedWindowIDs: [CGWindowID],
-    previousFrameHash: Int?
-  ) async throws -> (capture: LiveCapture?, frameHash: Int?) {
+    previousFrameHash: Int?,
+    styleMemo: [StyleMemoKey: OverlayLineStyle?]
+  ) async throws -> TickOutcome {
     // The live overlay is always placed over a region while running, so capture
     // that region (excluding our own windows via the bundle id below).
     //
@@ -508,26 +621,70 @@ struct CaptureFeature {
         Bundle.main.bundleIdentifier
       )
     }
-    // OCR (and everything after it) is the expensive part of a tick; skip it
-    // when the frame's pixels haven't changed since the last processed tick.
+    // Text extraction is the expensive part of a tick; skip it entirely when
+    // the frame's pixels haven't changed since the last processed tick.
     let frameHash = frameHash(of: image)
     if let frameHash, frameHash == previousFrameHash {
-      return (nil, frameHash)
+      return TickOutcome(capture: nil, frameHash: frameHash, styleMemo: styleMemo)
     }
-    let result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
-      try await ocr.recognizeText(image, settings.languages.source)
+
+    // Per-app AX-vs-OCR gate. Verdict unknown: run OCR (the safe baseline) AND
+    // an AX read, judge richness, and remember for the session. AX verdict:
+    // read the tree only — no recognition cost, which is what affords the
+    // fast tick. OCR verdict: skip AX entirely.
+    var result: OCRResult
+    var usedAX = false
+    var offscreen = [String]()
+    let axResult = await axReader.readLines(overlayFrame.rect)
+    if let axResult, let known = await AXVerdictMemory.shared.verdict(for: axResult.bundleID), known {
+      result = OCRResult(lines: axResult.lines)
+      usedAX = true
+      offscreen = axResult.offscreenTexts
+    } else {
+      result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
+        try await ocr.recognizeText(image, settings.languages.source)
+      }
+      if let axResult, await AXVerdictMemory.shared.verdict(for: axResult.bundleID) == nil {
+        // Judge: AX wins when it carries at least ~60% of what OCR sees (or a
+        // solid floor when OCR itself found little). AX text is exact where
+        // OCR is lossy, so a modest ratio is enough evidence of coverage.
+        let ocrChars = result.lines.reduce(0) { $0 + $1.text.count }
+        let useAX = axResult.visibleChars >= max(40, ocrChars * 3 / 5)
+        await AXVerdictMemory.shared.set(useAX, for: axResult.bundleID)
+        Log.capture.info(
+          "AX verdict for \(axResult.bundleID, privacy: .public): \(useAX ? "AX" : "OCR", privacy: .public) (ax=\(axResult.visibleChars) ocr=\(ocrChars) chars)"
+        )
+      }
     }
-    // Native-look colors per line, sampled while the frame is still in hand.
-    let styles = LineStyleSampler.styles(for: result.lines, in: image)
+
+    // Native-look colors: re-sample only lines whose text or frame changed;
+    // everything else reuses the memoized style from previous ticks.
+    var newMemo = [StyleMemoKey: OverlayLineStyle?]()
+    var styles = [OverlayLineStyle?]()
+    styles.reserveCapacity(result.lines.count)
+    for line in result.lines {
+      let key = StyleMemoKey(text: line.text, box: line.boundingBoxNormalized)
+      let style: OverlayLineStyle?
+      if let memoized = styleMemo[key] ?? newMemo[key] {
+        style = memoized
+      } else {
+        style = LineStyleSampler.style(for: line, in: image)
+      }
+      newMemo[key] = style
+      styles.append(style)
+    }
+
     // Only carry the screenshot when Window mode needs it for the backdrop.
     let needsImage = settings.overlay.liveMode == .window
     let capture = LiveCapture(
       imageData: needsImage ? image.pngData : nil,
       imageSize: CGSize(width: image.width, height: image.height),
       result: result,
-      styles: styles
+      styles: styles,
+      usedAX: usedAX,
+      offscreenTexts: offscreen
     )
-    return (capture, frameHash)
+    return TickOutcome(capture: capture, frameHash: frameHash, styleMemo: newMemo)
   }
 
   /// A cheap content hash of the frame: every 4th 8-byte word of the raw
