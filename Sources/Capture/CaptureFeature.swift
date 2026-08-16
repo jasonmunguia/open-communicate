@@ -841,14 +841,32 @@ struct CaptureFeature {
       let occluders = windows.filter { candidate in
         candidate.bundleID != bundleID && candidate.order < front.order
       }
+      var escaped = 0
       let kept = axResult.lines.filter { line in
-        let center = CGPoint(x: line.boundingBoxNormalized.midX, y: line.boundingBoxNormalized.midY)
-        // The menu bar belongs to the frontmost app's tree but sits outside
-        // its window frame, so allow it explicitly for that app.
-        let inMenuBar = front.order == 0 && center.y <= menuBarFraction
-        let inOwnWindow = appWindowList.contains { $0.normalizedFrame.contains(center) }
-        guard inOwnWindow || inMenuBar else { return false }
+        let box = line.boundingBoxNormalized
+        let center = CGPoint(x: box.midX, y: box.midY)
+        // Containment is checked on the WHOLE box, not just its center: a line
+        // must be physically inside the window it came from or it is not drawn.
+        // The menu bar belongs to the frontmost app's tree but sits outside its
+        // window frame, so it is allowed only when the line lies ENTIRELY in
+        // that strip — a y-only test is what let mis-mapped lines masquerade as
+        // menu-bar items in v7.
+        let inMenuBar = front.order == 0 && box.maxY <= menuBarFraction
+        let inOwnWindow = appWindowList.contains { window in
+          let overlap = window.normalizedFrame.intersection(box)
+          guard !overlap.isNull, box.width > 0, box.height > 0 else { return false }
+          return (overlap.width * overlap.height) / (box.width * box.height) >= 0.9
+        }
+        guard inOwnWindow || inMenuBar else {
+          escaped += 1
+          return false
+        }
         return !occluders.contains { $0.normalizedFrame.contains(center) }
+      }
+      if escaped > 0 {
+        Log.capture.error(
+          "Dropped \(escaped, privacy: .public) line(s) from \(bundleID, privacy: .public) outside their source window"
+        )
       }
       guard !kept.isEmpty else { continue }
       lines.append(contentsOf: kept)

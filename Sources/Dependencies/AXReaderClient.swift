@@ -479,16 +479,25 @@ private func visit(_ element: AXUIElement, depth: Int, context: inout WalkContex
     let key = "\(text)|\(Int(frame.minX))|\(Int(frame.minY))"
     if context.seen.contains(key) { return true }
     context.seen.insert(key)
+    // Normalize the INTERSECTION, never the raw frame. Normalizing the raw
+    // frame and clamping the result (what v7 did) *translated* a partially
+    // off-region element to the screen edge instead of clipping it — that is
+    // how a WhatsApp chat line ended up painted across the top of the screen
+    // and how stray chips appeared in the menu-bar strip. Clipping keeps a
+    // line physically where it is or discards it; it can never move.
     let box = CGRect(
-      x: (frame.minX - context.region.minX) / context.region.width,
-      y: (frame.minY - context.region.minY) / context.region.height,
-      width: frame.width / context.region.width,
-      height: frame.height / context.region.height
+      x: (intersection.minX - context.region.minX) / context.region.width,
+      y: (intersection.minY - context.region.minY) / context.region.height,
+      width: intersection.width / context.region.width,
+      height: intersection.height / context.region.height
     )
+    guard box.minX >= -0.0001, box.minY >= -0.0001, box.maxX <= 1.0001, box.maxY <= 1.0001 else {
+      return descendantYielded
+    }
     context.visible.append(OCRResult.Line(
-      boundingBoxNormalized: clamp01(box),
+      boundingBoxNormalized: box,
       text: text,
-      rowCount: estimatedRows(chars: text.count, box: frame)
+      rowCount: estimatedRows(chars: text.count, box: intersection)
     ))
     context.visibleChars += text.count
     context.accepted += 1
@@ -511,16 +520,9 @@ private func estimatedRows(chars: Int, box: CGRect) -> Int {
   return min(8, max(1, Int(rows)))
 }
 
-private func clamp01(_ rect: CGRect) -> CGRect {
-  let x = min(max(rect.minX, 0), 1)
-  let y = min(max(rect.minY, 0), 1)
-  return CGRect(
-    x: x,
-    y: y,
-    width: min(max(rect.width, 0.001), 1 - x),
-    height: min(max(rect.height, 0.001), 1 - y)
-  )
-}
+// (clamp01 removed: clamping an out-of-region box moves the line instead of
+// clipping it. Boxes are now produced from the region intersection, so they
+// are inside 0...1 by construction.)
 
 // MARK: - Small AX helpers
 
