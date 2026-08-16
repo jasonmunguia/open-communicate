@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228" fill="#F7F7F7"/>
+  <g transform="translate(512,512) scale(0.84) translate(-512,-512)">
+    <!-- top-right curved arrow -->
+    <path d="M508 132 C 640 60, 800 96, 872 200 L 940 150 L 916 300 L 772 254 L 838 206
+             C 782 132, 660 108, 560 156 Z" fill="#000"/>
+    <!-- outlined light bubble -->
+    <path d="M96 176 h420 a72 72 0 0 1 72 72 v300 a72 72 0 0 1 -72 72 h-232 l-146 116 v-116 h-42
+             a72 72 0 0 1 -72 -72 v-300 a72 72 0 0 1 72 -72 z"
+          fill="#FFF" stroke="#000" stroke-width="48" stroke-linejoin="round"/>
+    <!-- 文 : dot, horizontal bar, crossed falling strokes -->
+    <g stroke="#000" stroke-width="42" stroke-linecap="round" fill="none">
+      <line x1="292" y1="236" x2="292" y2="288"/>
+      <line x1="170" y1="330" x2="418" y2="330"/>
+      <path d="M336 356 C 320 440, 258 512, 178 556"/>
+      <path d="M252 356 C 286 452, 350 522, 424 558"/>
+    </g>
+    <!-- solid dark bubble -->
+    <path d="M508 336 h420 a72 72 0 0 1 72 72 v300 a72 72 0 0 1 -72 72 h-42 v116 l-146 -116 h-232
+             a72 72 0 0 1 -72 -72 v-300 a72 72 0 0 1 72 -72 z" fill="#000"/>
+    <g fill="none" stroke="#FFF" stroke-width="52" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M652 700 L 744 436 L 836 700"/>
+      <line x1="688" y1="606" x2="800" y2="606"/>
+    </g>
+    <!-- bottom-left curved arrow -->
+    <path d="M516 892 C 384 964, 224 928, 152 824 L 84 874 L 108 724 L 252 770 L 186 818
+             C 242 892, 364 916, 464 868 Z" fill="#000"/>
+  </g>
+</svg>
