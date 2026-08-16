@@ -160,7 +160,6 @@ enum LineStyleSampler {
       .intersection(CGRect(x: 0, y: 0, width: width, height: height))
     if patchRect.width >= 4, patchRect.height >= 4, let patchCrop = image.cropping(to: patchRect) {
       if
-        distance(rawGlyph, from: mean) >= eraseSeparationFloor,
         let reconstructed = erasedPatch(
           crop: patchCrop,
           rect: patchRect,
@@ -171,9 +170,10 @@ enum LineStyleSampler {
       {
         backdrop = reconstructed
         erased = true
-      } else if let plain = plainPatch(crop: patchCrop, rect: patchRect) {
-        backdrop = plain
       }
+      // No blur fallback. A smudge is a visible artifact and Jason's bar is
+      // "not photoshopped", so a line whose glyphs can't be cleanly erased
+      // renders NOTHING — the caller drops it when the style comes back nil.
       if backdrop != nil {
         backdropBox = CGRect(
           x: patchRect.minX / width,
@@ -184,6 +184,8 @@ enum LineStyleSampler {
       }
     }
 
+    // Erase or nothing: a nil style makes the caller drop the line entirely.
+    guard erased, backdrop != nil, backdropBox != nil else { return nil }
     return OverlayLineStyle(
       background: background,
       text: text,
@@ -191,21 +193,6 @@ enum LineStyleSampler {
       backdropBox: backdropBox,
       erased: erased
     )
-  }
-
-  /// Squared-distance floor between glyph and background colors below which
-  /// classification is untrustworthy and the blur fallback is used.
-  private static let eraseSeparationFloor = 0.03
-
-  /// Plain downsampled crop for the blur-fallback path.
-  private static func plainPatch(crop: CGImage, rect: CGRect) -> Data? {
-    let downscale = min(1, backdropMaxHeight / rect.height)
-    let w = max(8, Int(rect.width * downscale))
-    let h = max(8, Int(rect.height * downscale))
-    guard let context = rgbaContext(width: w, height: h) else { return nil }
-    context.interpolationQuality = .medium
-    context.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
-    return context.makeImage()?.pngData
   }
 
   /// Content-aware glyph erase: classify glyph pixels by nearest color
@@ -245,20 +232,52 @@ enum LineStyleSampler {
     let iy1 = min(h, Int((box.maxY - rect.minY) * sy) + 2)
     guard ix1 > ix0, iy1 > iy0 else { return nil }
 
-    // 1) Classify the WHOLE patch by nearest centroid. Reported text boxes
-    // under-report real ink (OCR tightness, AX frames), so the mask must be
-    // able to see glyph pixels outside the box — that leftover ink is what
-    // produced the "structure"/"ture" double-vision tails.
+    // 1) Classify against the LOCAL background rather than one global glyph
+    // colour. A first pass takes each tile's per-channel MEDIAN over all its
+    // pixels — text is a minority inside a tile, so the median is the
+    // background even in dark themes and over gradients. A pixel far enough
+    // from its own tile's median is ink. This replaces nearest-centroid
+    // classification, which assumed a single glyph colour and broke on
+    // syntax-highlighted dark UIs (leaving them to the blur path).
+    let tile = 8
+    let tw = (w + tile - 1) / tile
+    let th = (h + tile - 1) / tile
+    var tileMedian = [Double](repeating: 0, count: tw * th * 3)
+    var samples = [[Double]](repeating: [], count: 3)
+    for ty in 0 ..< th {
+      for tx in 0 ..< tw {
+        for channel in 0 ..< 3 { samples[channel].removeAll(keepingCapacity: true) }
+        for y in ty * tile ..< min(h, (ty + 1) * tile) {
+          for x in tx * tile ..< min(w, (tx + 1) * tile) {
+            let offset = (y * w + x) * 4
+            samples[0].append(Double(px[offset]))
+            samples[1].append(Double(px[offset + 1]))
+            samples[2].append(Double(px[offset + 2]))
+          }
+        }
+        for channel in 0 ..< 3 where !samples[channel].isEmpty {
+          let sorted = samples[channel].sorted()
+          tileMedian[(ty * tw + tx) * 3 + channel] = sorted[sorted.count / 2]
+        }
+      }
+    }
+
+    // Ink threshold scales with this line's own glyph/background separation,
+    // so faint low-contrast text and bold high-contrast text both classify.
+    let separation = distance(glyph, from: background)
+    let inkThreshold = max(0.004, separation * 0.12)
+
     var mask = [Bool](repeating: false, count: w * h)
     var columnInk = [Int](repeating: 0, count: w)
     var rowInk = [Int](repeating: 0, count: h)
     for y in 0 ..< h {
       for x in 0 ..< w {
         let offset = (y * w + x) * 4
-        let r = Double(px[offset]) / 255
-        let g = Double(px[offset + 1]) / 255
-        let b = Double(px[offset + 2]) / 255
-        if distance((r, g, b), from: glyph) < distance((r, g, b), from: background) {
+        let t = ((y / tile) * tw + x / tile) * 3
+        let dr = Double(px[offset]) / 255 - tileMedian[t] / 255
+        let dg = Double(px[offset + 1]) / 255 - tileMedian[t + 1] / 255
+        let db = Double(px[offset + 2]) / 255 - tileMedian[t + 2] / 255
+        if dr * dr + dg * dg + db * db > inkThreshold {
           mask[y * w + x] = true
           columnInk[x] += 1
           rowInk[y] += 1
@@ -342,29 +361,43 @@ enum LineStyleSampler {
       }
     }
 
-    // 3) Local background estimate: 8px tile grid, mean of unmasked pixels.
-    let tile = 8
-    let tw = (w + tile - 1) / tile
-    let th = (h + tile - 1) / tile
-    var sums = [Double](repeating: 0, count: tw * th * 3)
-    var counts = [Int](repeating: 0, count: tw * th)
-    for y in 0 ..< h {
-      for x in 0 ..< w where !dilated[y * w + x] {
-        let t = (y / tile) * tw + x / tile
-        let offset = (y * w + x) * 4
-        sums[t * 3] += Double(px[offset])
-        sums[t * 3 + 1] += Double(px[offset + 1])
-        sums[t * 3 + 2] += Double(px[offset + 2])
-        counts[t] += 1
-      }
-    }
+    // 4) Fill colour per tile: per-channel MEDIAN of that tile's unmasked
+    // pixels, over a 3x3 tile neighbourhood so thin gaps between glyphs
+    // aren't the only evidence. Median beats mean here — a few anti-aliased
+    // fringe pixels that survived the mask drag a mean toward the glyph
+    // colour and leave a grey haze, while the median ignores them.
     var tileColor = [Double](repeating: 0, count: tw * th * 3)
     var tileValid = [Bool](repeating: false, count: tw * th)
-    for t in 0 ..< tw * th where counts[t] > 0 {
-      tileColor[t * 3] = sums[t * 3] / Double(counts[t])
-      tileColor[t * 3 + 1] = sums[t * 3 + 1] / Double(counts[t])
-      tileColor[t * 3 + 2] = sums[t * 3 + 2] / Double(counts[t])
-      tileValid[t] = true
+    var bucket = [[Double]](repeating: [], count: 3)
+    for ty in 0 ..< th {
+      for tx in 0 ..< tw {
+        for channel in 0 ..< 3 { bucket[channel].removeAll(keepingCapacity: true) }
+        let yStart = max(0, (ty - 1) * tile)
+        let yEnd = min(h, (ty + 2) * tile)
+        let xStart = max(0, (tx - 1) * tile)
+        let xEnd = min(w, (tx + 2) * tile)
+        var y = yStart
+        while y < yEnd {
+          var x = xStart
+          while x < xEnd {
+            if !dilated[y * w + x] {
+              let offset = (y * w + x) * 4
+              bucket[0].append(Double(px[offset]))
+              bucket[1].append(Double(px[offset + 1]))
+              bucket[2].append(Double(px[offset + 2]))
+            }
+            // Stride keeps a 24x24 neighbourhood cheap without biasing colour.
+            x += 2
+          }
+          y += 2
+        }
+        guard bucket[0].count >= 4 else { continue }
+        for channel in 0 ..< 3 {
+          let sorted = bucket[channel].sorted()
+          tileColor[(ty * tw + tx) * 3 + channel] = sorted[sorted.count / 2]
+        }
+        tileValid[ty * tw + tx] = true
+      }
     }
     // Fully masked tiles borrow from valid neighbors (bold glyphs can own a
     // whole tile); anything still empty falls back to the global background.

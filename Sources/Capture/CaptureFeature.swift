@@ -1051,6 +1051,16 @@ struct CaptureFeature {
       styles.append(style)
     }
 
+    // What fraction of lines could be cleanly erased? Lines without a style
+    // render nothing at all now (no blur), so this is the honest quality
+    // number for the erase path.
+    let erasedCount = styles.reduce(0) { $0 + ($1?.erased == true ? 1 : 0) }
+    if !styles.isEmpty {
+      Log.capture.info(
+        "Erase coverage: \(erasedCount, privacy: .public)/\(styles.count, privacy: .public) lines erased, \(styles.count - erasedCount, privacy: .public) dropped"
+      )
+    }
+
     // Only carry the screenshot when Window mode needs it for the backdrop.
     let needsImage = settings.overlay.liveMode == .window
     let capture = LiveCapture(
