@@ -14,10 +14,21 @@ struct CaptureFeature {
   enum CancelID {
     case background
     case cacheSave
+    case invalidation
     case live
     case preTranslate
     case retarget
     case translation
+  }
+
+  /// Invalidation grid. Coarse enough to hash 20x a second, fine enough that a
+  /// changed tile localizes to a few lines.
+  enum Grid {
+    static let columns = 32
+    static let rows = 20
+    /// Thumbnail the invalidation pass grabs — 10x10 pixels per tile.
+    static let thumbWidth = columns * 10
+    static let thumbHeight = rows * 10
   }
 
   /// Memo key for pixel-sampled styles: a line re-samples only when its text
@@ -107,6 +118,10 @@ struct CaptureFeature {
     /// When the user last picked a target language — start of the
     /// pick-to-first-paint latency measurement logged on the next response.
     var targetPickedAt: Double?
+    /// Last moment each rendered line was confirmed still valid by the fast
+    /// invalidation pass. Kept out of OverlayLine so refreshing it can't churn
+    /// the render state. A line not confirmed within the TTL is dropped.
+    var lineConfirmedAt = [UUID: Double]()
 
     @Shared(.overlayFrame) var overlayFrame
     @Shared(.settings) var settings
@@ -129,6 +144,12 @@ struct CaptureFeature {
     case setLive(Bool)
     case targetChanged
     case retranslateVisible
+    /// Fast pass: these grid tiles changed since the last check — every line
+    /// touching one is now stale and must go this frame.
+    case invalidateTiles(Set<Int>)
+    /// Fast pass: the window layout itself changed (move/resize/close/space),
+    /// so every rendered line is suspect.
+    case invalidateAll
     case toggleLiveRequested
     case toggleLiveOverlayRequested
     case translationCompleted
@@ -166,6 +187,7 @@ struct CaptureFeature {
         state.translationUnavailable = false
         return .merge(
           .cancel(id: CancelID.live),
+          .cancel(id: CancelID.invalidation),
           .cancel(id: CancelID.translation),
           .cancel(id: CancelID.preTranslate),
           .cancel(id: CancelID.background),
@@ -288,6 +310,53 @@ struct CaptureFeature {
           return .merge(
             .cancel(id: CancelID.translation),
             warmUpVision(),
+            // INVALIDATION LOOP — independent of production. Its only job is
+            // deleting stale lines, so it runs ~20x a second on a thumbnail
+            // capture (no OCR, no AX, no translation) and never blocks on the
+            // producer. Deleting must never wait on producing.
+            .run { [clock, screenCapture, overlayFrame = state.$overlayFrame] send in
+              var previousTiles: [Int]?
+              var previousLayout: Int?
+              while !Task.isCancelled {
+                let frame = overlayFrame.wrappedValue
+                // Window layout changes (move, resize, close, hide, space
+                // switch) invalidate everything at once — cheap to detect and
+                // the case where stale lines are most obviously wrong.
+                let layout = windowLayoutFingerprint()
+                if let previousLayout, layout != previousLayout {
+                  await send(.invalidateAll)
+                }
+                previousLayout = layout
+
+                if
+                  let thumbnail = try? await screenCapture.captureThumbnail(
+                    frame.rect,
+                    [],
+                    displayID(coveringMostOf: frame.rect),
+                    Bundle.main.bundleIdentifier,
+                    Grid.thumbWidth,
+                    Grid.thumbHeight
+                  ),
+                  let tiles = tileHashes(of: thumbnail)
+                {
+                  if let previousTiles, previousTiles.count == tiles.count {
+                    var changed = Set<Int>()
+                    for index in tiles.indices where tiles[index] != previousTiles[index] {
+                      changed.insert(index)
+                    }
+                    if !changed.isEmpty {
+                      await send(.invalidateTiles(changed))
+                    } else {
+                      // Nothing moved: refresh the TTL on everything shown.
+                      await send(.invalidateTiles([]))
+                    }
+                  }
+                  previousTiles = tiles
+                }
+                try await clock.sleep(for: .milliseconds(50))
+              }
+            }
+            .cancellable(id: CancelID.invalidation, cancelInFlight: true),
             .run { [clock] send in
               // If the first capture hasn't landed by now, say why instead of
               // leaving an empty frame with a spinner on it.
@@ -353,6 +422,7 @@ struct CaptureFeature {
         } else {
           return .merge(
             .cancel(id: CancelID.live),
+            .cancel(id: CancelID.invalidation),
             .cancel(id: CancelID.translation),
             .cancel(id: CancelID.preTranslate),
             // Capture stopped — release any Electron screen-reader bridges.
@@ -423,6 +493,36 @@ struct CaptureFeature {
           styles: state.allDetectedStyles
         )
         return applyOCRResult(synthetic, into: &state)
+
+      case .invalidateTiles(let changed):
+        // DELETE-ONLY PATH. It never waits on capture, OCR, or translation:
+        // showing nothing is always correct, showing something stale never is.
+        let now = CFAbsoluteTimeGetCurrent()
+        var survivors = [OverlayLine]()
+        survivors.reserveCapacity(state.overlayLines.count)
+        for line in state.overlayLines {
+          // A line owns its text box and its erase patch; either one landing
+          // on a changed tile makes the whole unit stale.
+          var area = line.box
+          if let patch = line.style?.backdropBox { area = area.union(patch) }
+          if changed.contains(where: { tilesOf(area).contains($0) }) { continue }
+          if let confirmed = state.lineConfirmedAt[line.id], now - confirmed > 1.0 { continue }
+          survivors.append(line)
+        }
+        if survivors.count != state.overlayLines.count {
+          state.overlayLines = survivors
+        }
+        // Everything still standing is confirmed live as of now.
+        var confirmations = [UUID: Double]()
+        for line in survivors { confirmations[line.id] = now }
+        state.lineConfirmedAt = confirmations
+        return .none
+
+      case .invalidateAll:
+        guard !state.overlayLines.isEmpty else { return .none }
+        state.overlayLines = []
+        state.lineConfirmedAt = [:]
+        return .none
 
       case .toggleLiveRequested:
         guard state.overlayActive else { return .none }
@@ -962,6 +1062,88 @@ struct CaptureFeature {
       offscreenTexts: offscreen
     )
     return TickOutcome(capture: capture, frameHash: frameHash, styleMemo: newMemo)
+  }
+
+  /// Per-tile hash of a thumbnail: each tile is a 10x10 pixel block, hashed
+  /// from its raw bytes. Cheap enough for 20Hz and sensitive enough that a
+  /// character-sized change lands in some tile.
+  private func tileHashes(of image: CGImage) -> [Int]? {
+    let width = Grid.thumbWidth
+    let height = Grid.thumbHeight
+    guard
+      let space = CGColorSpace(name: CGColorSpace.sRGB),
+      let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+      )
+    else { return nil }
+    context.interpolationQuality = .low
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let base = context.data else { return nil }
+    let pixels = base.bindMemory(to: UInt8.self, capacity: width * height * 4)
+
+    let tileW = width / Grid.columns
+    let tileH = height / Grid.rows
+    var hashes = [Int](repeating: 0, count: Grid.columns * Grid.rows)
+    for ty in 0 ..< Grid.rows {
+      for tx in 0 ..< Grid.columns {
+        var hasher = Hasher()
+        for y in ty * tileH ..< (ty + 1) * tileH {
+          for x in tx * tileW ..< (tx + 1) * tileW {
+            let offset = (y * width + x) * 4
+            hasher.combine(pixels[offset])
+            hasher.combine(pixels[offset + 1])
+            hasher.combine(pixels[offset + 2])
+          }
+        }
+        hashes[ty * Grid.columns + tx] = hasher.finalize()
+      }
+    }
+    return hashes
+  }
+
+  /// Fingerprint of the on-screen window layout — pid plus bounds of every
+  /// normal-level window. Any move, resize, close, hide, or space change
+  /// alters it, which is the instant-drop trigger.
+  private func windowLayoutFingerprint() -> Int {
+    guard
+      let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements],
+        kCGNullWindowID
+      ) as? [[String: Any]]
+    else { return 0 }
+    var hasher = Hasher()
+    for window in windows {
+      guard
+        let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+        let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+        let bounds = window[kCGWindowBounds as String] as? [String: CGFloat]
+      else { continue }
+      hasher.combine(pid)
+      hasher.combine(Int(bounds["X"] ?? 0))
+      hasher.combine(Int(bounds["Y"] ?? 0))
+      hasher.combine(Int(bounds["Width"] ?? 0))
+      hasher.combine(Int(bounds["Height"] ?? 0))
+    }
+    return hasher.finalize()
+  }
+
+  /// Grid tiles a normalized rect touches.
+  private func tilesOf(_ rect: CGRect) -> Set<Int> {
+    let x0 = max(0, min(Grid.columns - 1, Int(rect.minX * CGFloat(Grid.columns))))
+    let x1 = max(0, min(Grid.columns - 1, Int(rect.maxX * CGFloat(Grid.columns))))
+    let y0 = max(0, min(Grid.rows - 1, Int(rect.minY * CGFloat(Grid.rows))))
+    let y1 = max(0, min(Grid.rows - 1, Int(rect.maxY * CGFloat(Grid.rows))))
+    var tiles = Set<Int>()
+    for y in y0 ... y1 {
+      for x in x0 ... x1 { tiles.insert(y * Grid.columns + x) }
+    }
+    return tiles
   }
 
   /// Height of the macOS menu bar as a fraction of a full-screen capture —

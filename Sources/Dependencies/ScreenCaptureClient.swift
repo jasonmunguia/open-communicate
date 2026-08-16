@@ -23,6 +23,18 @@ struct ScreenCaptureClient {
   /// Captures a single window by id, independent of what's stacked on top of it
   /// (matches the macOS screenshot window mode).
   var captureWindow: @Sendable (_ windowID: CGWindowID) async throws -> CGImage
+
+  /// A deliberately tiny capture of the region for the high-frequency
+  /// invalidation pass. ScreenCaptureKit does the downscale, so it costs a
+  /// fraction of a full-resolution grab and never touches Vision.
+  var captureThumbnail: @Sendable (
+    _ overlayFrame: CGRect?,
+    _ excludingWindowIDs: [CGWindowID],
+    _ displayID: CGDirectDisplayID?,
+    _ excludingBundleIdentifier: String?,
+    _ width: Int,
+    _ height: Int
+  ) async throws -> CGImage
 }
 
 // MARK: - ScreenCaptureError
@@ -131,6 +143,47 @@ extension ScreenCaptureClient: DependencyKey {
       configuration.height = max(1, Int(window.frame.height * scale))
 
       let filter = SCContentFilter(desktopIndependentWindow: window)
+      return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+    },
+    captureThumbnail: { overlayFrame, excludingWindowIDs, displayID, excludingBundleIdentifier, width, height in
+      try await ScreenRecordingPermissionTracker.shared.requestIfNeeded()
+      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+      let display = content.displays.first { display in
+        if let displayID { return display.displayID == displayID }
+        return display.displayID == CGMainDisplayID()
+      } ?? content.displays.first
+      guard let display else { throw ScreenCaptureError.noDisplay }
+
+      let nsScreen = NSScreen.screens.first { screen in
+        let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        return number?.uint32Value == display.displayID
+      }
+
+      let filter =
+        if
+          let excludingBundleIdentifier,
+          let excludedApp = content.applications.first(where: { $0.bundleIdentifier == excludingBundleIdentifier })
+        {
+          SCContentFilter(display: display, excludingApplications: [excludedApp], exceptingWindows: [])
+        } else {
+          SCContentFilter(
+            display: display,
+            excludingWindows: content.windows.filter { excludingWindowIDs.contains($0.windowID) }
+          )
+        }
+
+      let configuration = SCStreamConfiguration()
+      configuration.pixelFormat = kCVPixelFormatType_32BGRA
+      configuration.showsCursor = false
+      configuration.width = max(8, width)
+      configuration.height = max(8, height)
+      if
+        let overlayFrame,
+        let nsScreen,
+        let sourceRect = displayLocalRect(overlayFrame: overlayFrame, screen: nsScreen)
+      {
+        configuration.sourceRect = sourceRect
+      }
       return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
     }
   )
