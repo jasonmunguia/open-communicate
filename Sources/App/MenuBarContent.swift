@@ -199,14 +199,6 @@ struct MenuBarContent: View {
       }
       .keyboardShortcut(",", modifiers: .command)
 
-      Button {
-        store.send(.checkForUpdatesTapped)
-      } label: {
-        Label("Updates", systemImage: "arrow.triangle.2.circlepath")
-      }
-      .help("Check for Updates")
-      .disabled(!store.canCheckForUpdates)
-
       Spacer()
 
       Button {

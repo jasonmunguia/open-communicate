@@ -31,7 +31,6 @@ struct SettingsView: View {
         case .translation: TranslationSection()
         case .overlay: OverlaySection()
         case .shortcuts: ShortcutsSection()
-        case .updates: UpdatesSection(store: store)
         case .about: AboutSection()
         }
       }
@@ -51,7 +50,6 @@ struct SettingsView: View {
     case translation
     case overlay
     case shortcuts
-    case updates
     case about
 
     // MARK: Internal
@@ -68,7 +66,6 @@ struct SettingsView: View {
       case .translation: "Translation"
       case .overlay: "Overlay"
       case .shortcuts: "Shortcuts"
-      case .updates: "Updates"
       case .about: "About"
       }
     }
@@ -81,7 +78,6 @@ struct SettingsView: View {
       case .translation: "character.bubble"
       case .overlay: "rectangle.dashed"
       case .shortcuts: "command"
-      case .updates: "arrow.down.circle"
       case .about: "info.circle"
       }
     }
@@ -305,42 +301,6 @@ private struct ShortcutsSection: View {
 
 }
 
-// MARK: - UpdatesSection
-
-private struct UpdatesSection: View {
-
-  // MARK: Internal
-
-  let store: StoreOf<SettingsFeature>
-
-  var body: some View {
-    Section {
-      Toggle("Automatically check for updates", isOn: Binding($settings.updates.automaticChecks))
-      Picker("Check", selection: Binding($settings.updates.checkInterval)) {
-        ForEach(UpdateCheckInterval.allCases) { interval in
-          Text(interval.displayName).tag(interval)
-        }
-      }
-      .disabled(!settings.updates.automaticChecks)
-      Button("Check for Updates Now") {
-        store.send(.checkForUpdatesTapped)
-      }
-      .disabled(!store.canCheckForUpdates)
-    } header: {
-      Text("Software Update")
-    } footer: {
-      Text("SwiftyCrow checks in the background and notifies you when a new version is available.")
-        .font(.caption)
-        .foregroundStyle(.secondary)
-    }
-  }
-
-  // MARK: Private
-
-  @Shared(.settings) private var settings
-
-}
-
 // MARK: - AboutSection
 
 private struct AboutSection: View {
@@ -389,7 +349,6 @@ private struct AboutSection: View {
     ("swift-sharing", "https://github.com/pointfreeco/swift-sharing"),
     ("Magnet", "https://github.com/Clipy/Magnet"),
     ("swift-toml", "https://github.com/mattt/swift-toml"),
-    ("Sparkle", "https://github.com/sparkle-project/Sparkle"),
   ]
 
   /// Marketing version + build number from the app bundle, e.g. "2.1.0 (42)".

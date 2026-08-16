@@ -7,7 +7,6 @@ struct AppFeature {
   struct State {
     var capture = CaptureFeature.State()
     var settingsScreen = SettingsFeature.State()
-    var canCheckForUpdates = false
     /// Target languages installed on this Mac, for the popover's quick picker.
     /// Loaded once in `task`, the same way SettingsFeature loads its lists.
     var targetLanguages = [Language]()
@@ -22,15 +21,12 @@ struct AppFeature {
     case liveOverlayRequested
     case toggleLiveModeRequested
     case setLiveMode(OverlayLiveMode)
-    case canCheckForUpdatesChanged(Bool)
-    case checkForUpdatesTapped
     case targetLanguagesLoaded([Language])
   }
 
   @Dependency(\.globalShortcuts) var globalShortcuts
   @Dependency(\.languageCatalog) var languageCatalog
   @Dependency(\.overlay) var overlay
-  @Dependency(\.updater) var updater
 
   var body: some Reducer<State, Action> {
     Scope(state: \.capture, action: \.capture) {
@@ -72,13 +68,6 @@ struct AppFeature {
               }
             }
           },
-          .run { [updater, settings = state.$settings] _ in
-            for await config in Observations({
-              (settings.wrappedValue.updates.automaticChecks, settings.wrappedValue.updates.checkInterval)
-            }) {
-              updater.configure(automaticallyChecks: config.0, interval: config.1.seconds)
-            }
-          },
           .run { [overlay] send in
             // Controls drawn on the overlay (LIVE toggle, close) route back here.
             for await action in overlay.events() {
@@ -98,11 +87,6 @@ struct AppFeature {
                 globalShortcuts.setShortcut(event, shortcuts[keyPath: keyPath])
               }
             }
-          },
-          .run { [updater] send in
-            for await value in updater.canCheckForUpdates() {
-              await send(.canCheckForUpdatesChanged(value))
-            }
           }
         )
 
@@ -120,13 +104,6 @@ struct AppFeature {
       case .setLiveMode(let mode):
         state.$settings.withLock { $0.overlay.liveMode = mode }
         return .none
-
-      case .canCheckForUpdatesChanged(let value):
-        state.canCheckForUpdates = value
-        return .none
-
-      case .checkForUpdatesTapped:
-        return .run { [updater] _ in updater.checkForUpdates() }
 
       case .targetLanguagesLoaded(let languages):
         state.targetLanguages = languages

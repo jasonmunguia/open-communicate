@@ -71,9 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   // MARK: Internal
 
   func applicationDidFinishLaunching(_: Notification) {
-    // Start Sparkle's background check schedule by reading the dependency.
-    _ = updater
-
     // Vision's document-recognition model is cold at launch and goes cold again
     // across sleep, and loading it costs ~40s of this process's own time (see
     // VisionWarmUp). Pay it here, where nobody is waiting, rather than on the
@@ -138,7 +135,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   @Dependency(\.ocr) private var ocr
   @Dependency(\.overlay) private var overlay
-  @Dependency(\.updater) private var updater
 
   private var store: StoreOf<AppFeature>?
   private var lifetimeTask: Task<Void, Never>?

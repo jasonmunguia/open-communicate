@@ -4,8 +4,7 @@ import Sharing
 // MARK: - SettingsFeature
 
 /// Owns the Settings screen's side effects — loading the installed language
-/// lists, reading/writing the login item, and the updater's availability —
-/// so the views stay declarative.
+/// lists and reading/writing the login item — so the views stay declarative.
 @Reducer
 struct SettingsFeature {
 
@@ -14,7 +13,6 @@ struct SettingsFeature {
     var sourceLanguages = [Language]()
     var targetLanguages = [Language]()
     var launchAtLogin = false
-    var canCheckForUpdates = false
 
     @Shared(.settings) var settings
   }
@@ -24,13 +22,10 @@ struct SettingsFeature {
     case launchAtLoginLoaded(Bool)
     case launchAtLoginChanged(Bool)
     case languagesLoaded(source: [Language], target: [Language])
-    case canCheckForUpdatesChanged(Bool)
-    case checkForUpdatesTapped
   }
 
   @Dependency(\.languageCatalog) var languageCatalog
   @Dependency(\.loginItem) var loginItem
-  @Dependency(\.updater) var updater
 
   var body: some Reducer<State, Action> {
     Reduce { state, action in
@@ -45,11 +40,6 @@ struct SettingsFeature {
             async let source = languageCatalog.supported(intersectedWithOCR: true)
             async let target = languageCatalog.supported(intersectedWithOCR: false)
             await send(.languagesLoaded(source: [.auto] + source, target: target))
-          },
-          .run { [updater] send in
-            for await value in updater.canCheckForUpdates() {
-              await send(.canCheckForUpdatesChanged(value))
-            }
           }
         )
 
@@ -65,13 +55,6 @@ struct SettingsFeature {
         state.sourceLanguages = source
         state.targetLanguages = target
         return .none
-
-      case .canCheckForUpdatesChanged(let value):
-        state.canCheckForUpdates = value
-        return .none
-
-      case .checkForUpdatesTapped:
-        return .run { [updater] _ in updater.checkForUpdates() }
       }
     }
   }

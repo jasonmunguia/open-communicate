@@ -3,7 +3,6 @@ import ProjectDescription
 let bundleIdPrefix = "dev.PangMo5"
 
 let developmentTeam = Environment.developmentTeam.getString(default: "")
-let sparklePublicEDKey = Environment.sparklePublicEdKey.getString(default: "")
 // Single source of truth for the marketing version. The release workflow
 // verifies the pushed tag matches this before building.
 let appVersion = "2.9.0"
@@ -52,9 +51,6 @@ let project = Project(
         "CFBundleDisplayName": "$(APP_DISPLAY_NAME)",
         "CFBundleName": "$(APP_DISPLAY_NAME)",
         "NSScreenCaptureDescription": "SwiftyCrow captures the region under its overlay window to read text.",
-        "SUFeedURL": "https://pangmo5.dev/SwiftyCrow/appcast.xml",
-        "SUEnableAutomaticChecks": true,
-        "SUPublicEDKey": "$(SPARKLE_PUBLIC_ED_KEY)",
       ]),
       sources: ["Sources/**"],
       resources: ["Resources/**"],
@@ -64,13 +60,11 @@ let project = Project(
         .external(name: "Sharing"),
         .external(name: "Magnet"),
         .external(name: "TOML"),
-        .external(name: "Sparkle"),
       ],
       settings: .settings(
         base: signingSettings.merging([
           "MARKETING_VERSION": SettingValue(stringLiteral: appVersion),
           "CURRENT_PROJECT_VERSION": SettingValue(stringLiteral: buildNumber),
-          "SPARKLE_PUBLIC_ED_KEY": SettingValue(stringLiteral: sparklePublicEDKey),
           "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
           // Release display name; the Debug configuration overrides it below.
           "APP_DISPLAY_NAME": "SwiftyCrow",
