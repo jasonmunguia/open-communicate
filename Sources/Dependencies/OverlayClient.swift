@@ -8,6 +8,9 @@ import Foundation
 struct OverlayRenderState: Equatable, Sendable {
   var lines: [OverlayLine]
   var isVisible: Bool
+  /// Visual-only hide: the session keeps running, the window renders at
+  /// alpha 0 for instant re-show.
+  var isHiddenVisually = false
   var hideOnHover: Bool
   var isTranslating: Bool
   var isLive: Bool

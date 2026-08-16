@@ -45,12 +45,20 @@ final class OverlayWindowController: NSObject {
           window.orderFront(nil)
         }
       }
-      // Hide-on-hover keeps working without any interception: a global
-      // observe-only monitor fades the window while the cursor is over it.
-      if state.hideOnHover {
-        startHoverFade()
-      } else {
+      if state.isHiddenVisually {
+        // Visual-only hide: the session keeps running underneath; alpha 0
+        // makes re-show instant. (stopHoverFade resets alpha to 1 first.)
         stopHoverFade()
+        window?.alphaValue = 0
+      } else {
+        window?.alphaValue = 1
+        // Hide-on-hover keeps working without any interception: a global
+        // observe-only monitor fades the window while the cursor is over it.
+        if state.hideOnHover {
+          startHoverFade()
+        } else {
+          stopHoverFade()
+        }
       }
     } else {
       stopHoverFade()
@@ -60,7 +68,7 @@ final class OverlayWindowController: NSObject {
 
     // In Window mode the translation lives in a detached panel; the overlay
     // itself renders nothing.
-    let showResult = state.isVisible && model.isWindowFrame && !state.lines.isEmpty
+    let showResult = state.isVisible && !state.isHiddenVisually && model.isWindowFrame && !state.lines.isEmpty
     updateResultWindow(visible: showResult)
   }
 

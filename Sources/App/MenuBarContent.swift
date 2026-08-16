@@ -122,45 +122,48 @@ struct MenuBarContent: View {
         .padding(.leading, 4)
 
       VStack(spacing: 0) {
-        Button {
-          store.send(.capture(.liveSelectRequested))
-        } label: {
-          Label(
-            store.capture.overlayActive ? "Move live overlay…" : "Live overlay…",
-            systemImage: "viewfinder.rectangular"
-          )
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, 8)
-
-        Divider().padding(.leading, 28)
-
-        Button {
-          store.send(.capture(.toggleLiveOverlayRequested))
-        } label: {
-          Label(
-            store.capture.overlayActive ? "Hide overlay" : "Show on last region",
-            systemImage: store.capture.overlayActive ? "eye.slash" : "viewfinder"
-          )
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, 8)
-
-        Divider().padding(.leading, 28)
-
+        // The master switch: from cold this places a full-screen overlay and
+        // goes live in one motion; off stops capturing and translating.
         Toggle(isOn: Binding(
           get: { store.capture.isLive },
           set: { store.send(.capture(.setLive($0))) }
         )) {
           Label("Live translation", systemImage: "dot.radiowaves.left.and.right")
         }
-        .disabled(!store.capture.overlayActive)
         .toggleStyle(.switch)
         .controlSize(.small)
+        .padding(.vertical, 8)
+
+        Divider().padding(.leading, 28)
+
+        // Visual-only: the session keeps running while hidden.
+        Button {
+          store.send(.capture(.toggleLiveOverlayRequested))
+        } label: {
+          Label(
+            store.capture.overlayHidden ? "Show overlay" : "Hide overlay",
+            systemImage: store.capture.overlayHidden ? "eye" : "eye.slash"
+          )
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(!store.capture.overlayActive)
+        .padding(.vertical, 8)
+
+        Divider().padding(.leading, 28)
+
+        Button {
+          store.send(.capture(.liveSelectRequested))
+        } label: {
+          Label(
+            store.capture.overlayActive ? "Move live overlay…" : "Custom region…",
+            systemImage: "viewfinder.rectangular"
+          )
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
         .padding(.vertical, 8)
 
         Divider().padding(.leading, 28)

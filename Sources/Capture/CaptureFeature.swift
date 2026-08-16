@@ -84,6 +84,9 @@ struct CaptureFeature {
     /// Whether a live overlay is currently placed on screen. There's no overlay
     /// until the user selects a region/window; `dismissOverlay` clears it.
     var overlayActive = false
+    /// Visual-only hide: the session keeps capturing and translating; the
+    /// window just renders at alpha 0, so re-show is instant.
+    var overlayHidden = false
     /// Bumped each time the overlay is (re)placed, so the window controller knows
     /// to snap to the new frame even when it's already on screen.
     var overlayPlacementID = 0
@@ -135,6 +138,7 @@ struct CaptureFeature {
       switch action {
       case .dismissOverlay:
         state.overlayActive = false
+        state.overlayHidden = false
         state.isLive = false
         state.isCapturing = false
         state.isTranslating = false
@@ -195,6 +199,7 @@ struct CaptureFeature {
       case .overlayPlaced(let frame):
         state.$overlayFrame.withLock { $0 = OverlayFrame(rect: frame) }
         state.overlayActive = true
+        state.overlayHidden = false
         state.overlayPlacementID += 1
         return .send(.setLive(true))
 
@@ -247,9 +252,10 @@ struct CaptureFeature {
 
       case .setLive(let isLive):
         if isLive, !state.overlayActive {
-          state.isLive = false
-          state.isCapturing = false
-          return .cancel(id: CancelID.live)
+          // Master switch from cold: place the overlay over the whole main
+          // screen and go live — no region selection involved. overlayPlaced
+          // re-sends setLive(true) once the frame is set.
+          return .send(.fullScreenOverlayRequested)
         }
         state.isLive = isLive
         state.isCapturing = isLive
@@ -338,16 +344,13 @@ struct CaptureFeature {
         return .send(.setLive(!state.isLive))
 
       case .toggleLiveOverlayRequested:
-        // Flip the live overlay on/off on the last-used region without
-        // re-selecting. When it's up, tear it down via dismissOverlay — that
-        // cancels the live-capture loop, the translation task group, and the
-        // background blur, so no capture/OCR/translation keeps running while
-        // it's off. Otherwise re-place it on the remembered frame (persisted in
-        // overlay-frame.json) and go live.
-        if state.overlayActive {
-          return .send(.dismissOverlay)
-        }
-        return .send(.overlayPlaced(state.overlayFrame.rect))
+        // Visual-only hide/show: the session keeps capturing and translating,
+        // the overlay just drops to alpha 0 — re-show is instant because the
+        // lines never went away. From cold this is another master-switch
+        // entry: start the full-screen session.
+        guard state.overlayActive else { return .send(.setLive(true)) }
+        state.overlayHidden.toggle()
+        return .none
 
       case .preTranslate(let texts):
         let configured = state.settings.languages.source

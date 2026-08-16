@@ -149,6 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     return OverlayRenderState(
       lines: store.capture.overlayLines,
       isVisible: store.capture.overlayActive,
+      isHiddenVisually: store.capture.overlayHidden,
       hideOnHover: store.settings.overlay.hideOnHover,
       // Drive the overlay spinner off "busy" (capture/OCR in flight OR
       // translating), not just the translation phase — otherwise it only
