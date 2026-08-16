@@ -115,8 +115,11 @@ enum LineStyleSampler {
     // capture frame. Compositing anything there produces the dark rectangle
     // seen in WhatsApp, so this line gets no patch at all and the caller
     // skips drawing it rather than stamping a rect over live content.
+    // Floor kept deliberately low so it only catches genuinely featureless
+    // patches (blank areas, all-black failed frames) and never eats real
+    // low-contrast text such as dark-on-dark menu titles.
     let peakContrast = inner.map { distance($0, from: mean) }.max() ?? 0
-    guard peakContrast > 0.0015 else { return nil }
+    guard peakContrast > 0.0004 else { return nil }
 
     // Glyph color: the quartile of inner pixels farthest from the background
     // is dominated by the strokes; average it. (The rest is the inter-glyph
@@ -146,10 +149,14 @@ enum LineStyleSampler {
     var backdrop: Data?
     var backdropBox: CGRect?
     var erased = false
-    // Generous pad: the ink-extent scan can only find leftover glyph tails
-    // that lie inside the patch, so the patch must reach past the reported box.
-    let patchPad: CGFloat = min(64, max(10, box.height * 0.9))
-    let patchRect = box.insetBy(dx: -patchPad, dy: -patchPad)
+    // The ink-extent scan can only erase what lies INSIDE the patch, so the
+    // patch must reach as far as a leftover tail can. Tails scale with the
+    // line's LENGTH (a short translation over a long headline leaves most of
+    // the original showing), so the horizontal pad tracks box width, not just
+    // glyph height — that is what left "…IGENCI" and the menu-bar tail behind.
+    let padX: CGFloat = min(320, max(14, box.width * 0.45))
+    let padY: CGFloat = min(64, max(8, box.height * 0.6))
+    let patchRect = box.insetBy(dx: -padX, dy: -padY)
       .intersection(CGRect(x: 0, y: 0, width: width, height: height))
     if patchRect.width >= 4, patchRect.height >= 4, let patchCrop = image.cropping(to: patchRect) {
       if
@@ -262,7 +269,13 @@ enum LineStyleSampler {
     // 2) Ink extent: grow the reported box outward while ink continues, and
     // stop after a run of clear columns/rows — that gap is the boundary
     // between this line and its neighbours, so nothing next door is touched.
-    let gap = max(2, Int(Double(h) * 0.12))
+    //
+    // The tolerance scales with GLYPH height, not patch height: at headline
+    // sizes the spaces between words are themselves tens of pixels wide, and
+    // a patch-relative gap treated them as the end of the line, stopping the
+    // scan mid-headline and leaving the tail visible.
+    let glyphHeightPx = max(4.0, Double(iy1 - iy0))
+    let gap = min(48, max(3, Int(glyphHeightPx * 0.62)))
     var ex0 = ix0
     var run = 0
     var x = ix0 - 1
