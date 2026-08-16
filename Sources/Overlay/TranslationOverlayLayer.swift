@@ -13,11 +13,24 @@ struct TranslationOverlayLayer: View {
   var body: some View {
     GeometryReader { proxy in
       ZStack(alignment: .topLeading) {
-        // All backdrops under all text: overlapping lines must never put one
-        // line's blur patch over another line's translation.
+        // Backdrops under text so overlapping lines never cover each other's
+        // glyphs — but BOTH passes iterate the same `renderable` list, so a
+        // backdrop can never exist without the text that justifies it. An
+        // erase patch with no glyphs is just a filled rectangle (a black box
+        // on dark themes) — exactly the orphaned-patch defect.
         backdrops(in: proxy.size)
         chips(in: proxy.size)
       }
+    }
+  }
+
+  /// Lines that will actually paint glyphs. A line whose display text is empty
+  /// or whitespace draws nothing, so it must not contribute a backdrop either:
+  /// same list, same frame, same lifetime.
+  private var renderable: [OverlayLine] {
+    lines.filter { line in
+      let text = line.translated ?? line.sourceText
+      return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
   }
 
@@ -27,7 +40,7 @@ struct TranslationOverlayLayer: View {
   /// Background texture and gradients survive — this works on photos too.
   @ViewBuilder
   private func backdrops(in size: CGSize) -> some View {
-    ForEach(lines) { line in
+    ForEach(renderable) { line in
       if
         let style = line.style,
         let data = style.backdrop,
@@ -84,7 +97,7 @@ struct TranslationOverlayLayer: View {
 
   @ViewBuilder
   private func chips(in size: CGSize) -> some View {
-    ForEach(lines) { line in
+    ForEach(renderable) { line in
       let box = line.box
       let width = max(1, box.width * size.width)
       let height = max(1, box.height * size.height)

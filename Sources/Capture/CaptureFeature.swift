@@ -526,9 +526,11 @@ struct CaptureFeature {
           state.targetPickedAt = nil
         }
         if let index = state.overlayLines.firstIndex(where: { $0.id == lineID }) {
-          if translated == state.overlayLines[index].sourceText {
-            // Identity translation — rendering it adds nothing; drop the line
-            // (the cache entry keeps future passes from re-asking).
+          let isEmpty = translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          if isEmpty || translated == state.overlayLines[index].sourceText {
+            // Nothing to paint — an identity translation adds nothing, and an
+            // empty one would leave its erase patch on screen as a bare filled
+            // rectangle. Drop the line so patch and glyphs die together.
             state.overlayLines.remove(at: index)
           } else {
             state.overlayLines[index].translated = translated
