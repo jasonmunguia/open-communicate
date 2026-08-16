@@ -44,18 +44,31 @@ struct AXTargetApp: Sendable {
   var bundleID: String
 }
 
+// MARK: - AXWindowInfo
+
+/// One on-screen window intersecting the capture region. `normalizedFrame` is
+/// in the same 0–1 top-left space the pipeline uses for text boxes, so callers
+/// never deal with CG coordinates. `order` is 0 for the frontmost window.
+struct AXWindowInfo: Sendable, Equatable {
+  var pid: pid_t
+  var bundleID: String
+  var normalizedFrame: CGRect
+  var order: Int
+}
+
 // MARK: - AXReaderClient
 
 @DependencyClient
 struct AXReaderClient {
   /// Resolves the app under `region` without touching its AX tree.
   var targetApp: @Sendable (_ region: CGRect) async -> AXTargetApp?
-  /// Reads the AX tree of the app owning the topmost window under `region`
-  /// (AppKit global coordinates, bottom-left origin). Returns nil when the
-  /// process lacks Accessibility permission, no window is under the region,
-  /// or the tree yields nothing. Sets Electron's AXManualAccessibility and
-  /// records the pid so the bridge can be released later.
-  var readLines: @Sendable (_ region: CGRect) async -> AXReadResult?
+  /// Every visible window intersecting `region`, front-to-back — the input to
+  /// per-window text sourcing. Window list only, zero AX contact.
+  var visibleWindows: @Sendable (_ region: CGRect) async -> [AXWindowInfo] = { _ in [] }
+  /// Reads ONE app's AX tree scoped to `region` (rather than whichever app
+  /// happens to be frontmost), so each window on screen can be sourced from
+  /// the app that actually owns it.
+  var readApp: @Sendable (_ pid: pid_t, _ bundleID: String, _ region: CGRect) async -> AXReadResult?
   /// Clears AXManualAccessibility on one app — used the moment an OCR verdict
   /// makes its tree unnecessary, so the app drops screen-reader mode.
   var releaseBridge: @Sendable (_ pid: pid_t) async -> Void
@@ -138,14 +151,29 @@ extension AXReaderClient: DependencyKey {
       guard let owner = topmostApp(under: cgRegion) else { return nil }
       return AXTargetApp(pid: owner.pid, bundleID: owner.bundleID)
     },
-    readLines: { region in
+    visibleWindows: { region in
+      guard let cgRegion = await cgSpace(region), cgRegion.width > 0, cgRegion.height > 0 else { return [] }
+      return windowsIntersecting(cgRegion).enumerated().map { index, window in
+        AXWindowInfo(
+          pid: window.pid,
+          bundleID: window.bundleID,
+          normalizedFrame: CGRect(
+            x: (window.frame.minX - cgRegion.minX) / cgRegion.width,
+            y: (window.frame.minY - cgRegion.minY) / cgRegion.height,
+            width: window.frame.width / cgRegion.width,
+            height: window.frame.height / cgRegion.height
+          ),
+          order: index
+        )
+      }
+    },
+    readApp: { pid, bundleID, region in
       // Accessibility is a separate TCC grant from Screen Recording. Prompt
       // once; until granted every read returns nil and OCR carries the load.
       guard await AXTrust.check() else { return nil }
       guard let cgRegion = await cgSpace(region) else { return nil }
-      guard let owner = topmostApp(under: cgRegion) else { return nil }
-      await AXVerdictMemory.shared.noteBridged(owner.pid)
-      return readTree(pid: owner.pid, bundleID: owner.bundleID, region: cgRegion)
+      await AXVerdictMemory.shared.noteBridged(pid)
+      return readTree(pid: pid, bundleID: bundleID, region: cgRegion)
     },
     releaseBridge: { pid in
       setManualAccessibility(false, pid: pid)
@@ -208,6 +236,39 @@ private enum AXTrust {
 }
 
 // MARK: - Window lookup
+
+/// Every normal-level window intersecting the region, front-to-back. Our own
+/// overlay windows are excluded by pid; tiny windows (shadow helpers, status
+/// popovers) are ignored so they can't claim screen area.
+private func windowsIntersecting(_ region: CGRect) -> [(pid: pid_t, bundleID: String, frame: CGRect)] {
+  guard
+    let windows = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID
+    ) as? [[String: Any]]
+  else { return [] }
+  let ownPID = ProcessInfo.processInfo.processIdentifier
+  var result = [(pid: pid_t, bundleID: String, frame: CGRect)]()
+  // CGWindowList returns front-to-back already.
+  for window in windows {
+    guard
+      let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+      let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat]
+    else { continue }
+    let frame = CGRect(
+      x: bounds["X"] ?? 0,
+      y: bounds["Y"] ?? 0,
+      width: bounds["Width"] ?? 0,
+      height: bounds["Height"] ?? 0
+    )
+    guard frame.width >= 120, frame.height >= 80, frame.intersects(region) else { continue }
+    let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid.\(pid)"
+    result.append((pid, bundleID, frame))
+    if result.count >= 12 { break }
+  }
+  return result
+}
 
 /// The app owning the topmost normal-level window under the region's center
 /// (our own overlay windows are excluded by pid).

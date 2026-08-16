@@ -798,77 +798,121 @@ struct CaptureFeature {
     // fast tick. OCR verdict: ZERO AX contact from then on — Electron apps
     // flip into screen-reader mode when an assistive client reads their tree,
     // so the app under the overlay must never be touched once OCR won.
-    var result: OCRResult
-    var usedAX = false
+    // PER-WINDOW SOURCING. The whole screen is not one app: each visible
+    // window is sourced from the app that owns it (AX where that app's
+    // verdict qualifies, pixels otherwise), lines are clipped to the window's
+    // unoccluded area, and the sets are merged. Sourcing the entire screen
+    // from whichever app happened to be frontmost is what made WhatsApp's
+    // announcements take over the screen the moment he clicked into it.
+    var lines = [OCRResult.Line]()
     var offscreen = [String]()
-    let targetApp = await axReader.targetApp(overlayFrame.rect)
-    let knownVerdict: Bool? = if let targetApp {
-      await AXVerdictMemory.shared.verdict(for: targetApp.bundleID)
-    } else {
-      nil
+    var usedAX = false
+
+    let windows = await axReader.visibleWindows(overlayFrame.rect)
+    // One AX read per app (not per window), front-most apps first, capped so a
+    // crowded screen can't blow the tick budget.
+    var appOrder = [String]()
+    var appWindows = [String: [AXWindowInfo]]()
+    for window in windows {
+      if appWindows[window.bundleID] == nil {
+        appWindows[window.bundleID] = []
+        appOrder.append(window.bundleID)
+      }
+      appWindows[window.bundleID]?.append(window)
     }
-    if
-      let targetApp,
-      let knownVerdict,
-      await AXVerdictMemory.shared.shouldLogDecision(for: targetApp.bundleID)
-    {
-      let reason = AXSourcePolicy.isForcedOCR(targetApp.bundleID) ? "policy override" : "session verdict"
+
+    var axCoveredAreas = [CGRect]()
+    var axAppCount = 0
+    for bundleID in appOrder {
+      guard axAppCount < 3 else { break }
+      guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
+      guard await AXVerdictMemory.shared.verdict(for: bundleID) == true else { continue }
+      guard let axResult = await axReader.readApp(front.pid, bundleID, overlayFrame.rect) else { continue }
+      if axResult.isAnnouncementHeavy {
+        await AXVerdictMemory.shared.set(false, for: bundleID)
+        await axReader.releaseBridge(front.pid)
+        Log.capture.info(
+          "AX demoted to OCR for \(bundleID, privacy: .public): announcement-heavy tree (\(axResult.announcementCount, privacy: .public) rejected vs \(axResult.acceptedCount, privacy: .public) accepted)"
+        )
+        continue
+      }
+      // Keep only lines that fall inside this app's own windows and are not
+      // hidden behind a window stacked in front of them.
+      let occluders = windows.filter { candidate in
+        candidate.bundleID != bundleID && candidate.order < front.order
+      }
+      let kept = axResult.lines.filter { line in
+        let center = CGPoint(x: line.boundingBoxNormalized.midX, y: line.boundingBoxNormalized.midY)
+        // The menu bar belongs to the frontmost app's tree but sits outside
+        // its window frame, so allow it explicitly for that app.
+        let inMenuBar = front.order == 0 && center.y <= menuBarFraction
+        let inOwnWindow = appWindowList.contains { $0.normalizedFrame.contains(center) }
+        guard inOwnWindow || inMenuBar else { return false }
+        return !occluders.contains { $0.normalizedFrame.contains(center) }
+      }
+      guard !kept.isEmpty else { continue }
+      lines.append(contentsOf: kept)
+      offscreen.append(contentsOf: axResult.offscreenTexts)
+      axCoveredAreas.append(contentsOf: appWindowList.map(\.normalizedFrame))
+      usedAX = true
+      axAppCount += 1
+    }
+
+    // Pixels cover everything AX did not claim — desktop, menu bar, and every
+    // window whose app is OCR-sourced or still unjudged.
+    let uncovered = uncoveredFraction(of: axCoveredAreas)
+    if uncovered > 0.05 || lines.isEmpty {
+      let ocrResult = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
+        try await ocr.recognizeText(image, settings.languages.source)
+      }
+      let ocrLines = ocrResult.lines.filter { line in
+        let center = CGPoint(x: line.boundingBoxNormalized.midX, y: line.boundingBoxNormalized.midY)
+        return !axCoveredAreas.contains { $0.contains(center) }
+      }
+      lines.append(contentsOf: ocrLines)
+
+      // Judge any app still unjudged, using this OCR pass as the yardstick.
+      for bundleID in appOrder.prefix(3) {
+        guard await AXVerdictMemory.shared.verdict(for: bundleID) == nil else { continue }
+        guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
+        guard let axResult = await axReader.readApp(front.pid, bundleID, overlayFrame.rect) else { continue }
+        // Compare only within this app's own windows — screen-wide totals
+        // would judge an app by text it doesn't own.
+        let ocrCharsInWindows = ocrResult.lines.reduce(0) { total, line in
+          let center = CGPoint(x: line.boundingBoxNormalized.midX, y: line.boundingBoxNormalized.midY)
+          return appWindowList.contains { $0.normalizedFrame.contains(center) } ? total + line.text.count : total
+        }
+        let useAX = !axResult.isAnnouncementHeavy
+          && axResult.visibleChars >= max(40, ocrCharsInWindows * 3 / 5)
+        await AXVerdictMemory.shared.set(useAX, for: bundleID)
+        if !useAX {
+          await axReader.releaseBridge(front.pid)
+        }
+        Log.capture.info(
+          "AX verdict for \(bundleID, privacy: .public): \(useAX ? "AX" : "OCR", privacy: .public) (ax=\(axResult.visibleChars, privacy: .public) ocr=\(ocrCharsInWindows, privacy: .public) chars, announcements=\(axResult.announcementCount, privacy: .public))"
+        )
+      }
+    }
+
+    // Log each app's standing source once per session.
+    for bundleID in appOrder.prefix(3) {
+      guard
+        let verdict = await AXVerdictMemory.shared.verdict(for: bundleID),
+        await AXVerdictMemory.shared.shouldLogDecision(for: bundleID)
+      else { continue }
+      let reason = AXSourcePolicy.isForcedOCR(bundleID) ? "policy override" : "session verdict"
       Log.capture.info(
-        "Text source \(targetApp.bundleID, privacy: .public): \(knownVerdict ? "AX" : "OCR", privacy: .public) (\(reason, privacy: .public))"
+        "Text source \(bundleID, privacy: .public): \(verdict ? "AX" : "OCR", privacy: .public) (\(reason, privacy: .public))"
       )
     }
-    if knownVerdict == true, let axResult = await axReader.readLines(overlayFrame.rect) {
-      if axResult.isAnnouncementHeavy {
-        // The tree describes rather than displays (composed screen-reader
-        // strings). Demote for the session and use pixels for this tick.
-        await AXVerdictMemory.shared.set(false, for: axResult.bundleID)
-        await axReader.releaseBridge(axResult.pid)
-        Log.capture.info(
-          "AX demoted to OCR for \(axResult.bundleID, privacy: .public): announcement-heavy tree (\(axResult.announcementCount, privacy: .public) rejected vs \(axResult.acceptedCount, privacy: .public) accepted)"
-        )
-        result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
-          try await ocr.recognizeText(image, settings.languages.source)
-        }
-      } else {
-        result = OCRResult(lines: axResult.lines)
-        usedAX = true
-        offscreen = axResult.offscreenTexts
-      }
-    } else if knownVerdict != nil {
-      // OCR verdict (or an AX-verdict read that failed this tick): recognize
-      // pixels; for OCR-verdict apps the tree is never touched again.
-      result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
-        try await ocr.recognizeText(image, settings.languages.source)
-      }
-    } else {
-      // Verdict unknown: OCR carries the tick; judge against one AX read.
-      result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
-        try await ocr.recognizeText(image, settings.languages.source)
-      }
-      if
-        let targetApp,
-        let axResult = await axReader.readLines(overlayFrame.rect),
-        axResult.bundleID == targetApp.bundleID
-      {
-        // Judge: AX wins when it carries at least ~60% of what OCR sees (or a
-        // solid floor when OCR itself found little). AX text is exact where
-        // OCR is lossy, so a modest ratio is enough evidence of coverage.
-        let ocrChars = result.lines.reduce(0) { $0 + $1.text.count }
-        // An announcement-heavy tree loses outright, however much text it
-        // reports — those strings are composed metadata, not what's drawn.
-        let useAX = !axResult.isAnnouncementHeavy
-          && axResult.visibleChars >= max(40, ocrChars * 3 / 5)
-        await AXVerdictMemory.shared.set(useAX, for: axResult.bundleID)
-        if !useAX {
-          // The tree isn't needed — release the Electron bridge immediately
-          // so the app (e.g. VSCode) drops screen-reader mode.
-          await axReader.releaseBridge(axResult.pid)
-        }
-        Log.capture.info(
-          "AX verdict for \(axResult.bundleID, privacy: .public): \(useAX ? "AX" : "OCR", privacy: .public) (ax=\(axResult.visibleChars) ocr=\(ocrChars) chars)"
-        )
-      }
+
+    // Stable top-to-bottom order across mixed sources.
+    lines.sort {
+      let a = $0.boundingBoxNormalized
+      let b = $1.boundingBoxNormalized
+      return abs(a.minY - b.minY) < 0.004 ? a.minX < b.minX : a.minY < b.minY
     }
+    let result = OCRResult(lines: lines)
 
     // Native-look colors: re-sample only lines whose text or frame changed;
     // everything else reuses the memoized style from previous ticks.
@@ -898,6 +942,32 @@ struct CaptureFeature {
       offscreenTexts: offscreen
     )
     return TickOutcome(capture: capture, frameHash: frameHash, styleMemo: newMemo)
+  }
+
+  /// Height of the macOS menu bar as a fraction of a full-screen capture —
+  /// the strip that belongs to the frontmost app's tree but sits outside its
+  /// window frame. Deliberately generous; it only widens what the frontmost
+  /// app may contribute up top.
+  private var menuBarFraction: CGFloat { 0.028 }
+
+  /// Share of the capture region no AX-sourced window claims, by sampling a
+  /// coarse grid. Cheap and good enough to decide whether pixels are needed
+  /// this tick (exact rectangle subtraction would cost more than it saves).
+  private func uncoveredFraction(of covered: [CGRect]) -> CGFloat {
+    guard !covered.isEmpty else { return 1 }
+    let columns = 32
+    let rows = 20
+    var uncovered = 0
+    for row in 0 ..< rows {
+      for column in 0 ..< columns {
+        let point = CGPoint(
+          x: (CGFloat(column) + 0.5) / CGFloat(columns),
+          y: (CGFloat(row) + 0.5) / CGFloat(rows)
+        )
+        if !covered.contains(where: { $0.contains(point) }) { uncovered += 1 }
+      }
+    }
+    return CGFloat(uncovered) / CGFloat(columns * rows)
   }
 
   /// A cheap content hash of the frame: every 4th 8-byte word of the raw
