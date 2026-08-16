@@ -408,11 +408,23 @@ struct CaptureFeature {
                     continue
                   }
 
+                  // Deduplicate before spending the pipe. Translation is a
+                  // hard ~130 chars/second on this machine (measured: neither
+                  // request chunking nor concurrent sessions move it), so the
+                  // only real lever is asking it for less. A page repeats
+                  // strings constantly — nav labels, "Sponsored", buttons —
+                  // and one result serves every node sharing that text.
                   var groups = [String: (source: Locale.Language, items: [TranslationLine])]()
-                  var keys = [UUID: (nodeID: Int, key: TranslationCacheKey)]()
+                  var keys = [UUID: (nodeIDs: [Int], key: TranslationCacheKey)]()
+                  var byText = [String: UUID]()
                   for item in pending {
+                    if let existing = byText[item.node.text] {
+                      keys[existing]?.nodeIDs.append(item.node.id)
+                      continue
+                    }
                     let id = UUID()
-                    keys[id] = (item.node.id, item.key)
+                    byText[item.node.text] = id
+                    keys[id] = ([item.node.id], item.key)
                     groups[item.source.maximalIdentifier, default: (item.source, [])].items
                       .append(TranslationLine(id: id, text: item.node.text))
                   }
@@ -436,7 +448,9 @@ struct CaptureFeature {
                     for group in groups.values {
                       let items = group.items.filter { line in
                         guard let mapping = keys[line.id] else { return false }
-                        let isViewport = viewportIDs.contains(mapping.nodeID)
+                        // A shared string counts as viewport work if ANY of
+                        // the nodes using it is on screen.
+                        let isViewport = mapping.nodeIDs.contains { viewportIDs.contains($0) }
                         return pass == 0 ? isViewport : !isViewport
                       }
                       guard !items.isEmpty else { continue }
@@ -449,8 +463,10 @@ struct CaptureFeature {
                           cacheDelta[mapping.key] = result.text
                           let original = items.first { $0.id == result.id }?.text
                           if result.text != original {
-                            fresh[mapping.nodeID] = result.text
-                            flushBuffer[mapping.nodeID] = result.text
+                            for nodeID in mapping.nodeIDs {
+                              fresh[nodeID] = result.text
+                              flushBuffer[nodeID] = result.text
+                            }
                           }
                           let now = CFAbsoluteTimeGetCurrent()
                           if flushBuffer.count >= 8 || now - lastFlush > 0.4 {
