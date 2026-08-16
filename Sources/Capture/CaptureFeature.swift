@@ -14,6 +14,7 @@ struct CaptureFeature {
   enum CancelID {
     case background
     case cacheSave
+    case domTranslate
     case invalidation
     case live
     case preTranslate
@@ -118,6 +119,12 @@ struct CaptureFeature {
     /// When the user last picked a target language — start of the
     /// pick-to-first-paint latency measurement logged on the next response.
     var targetPickedAt: Double?
+    /// Browser bundle ids currently translated in the page itself (DOM mode).
+    /// The overlay must not also paint these windows.
+    var domOwnedBrowsers = Set<String>()
+    /// Browsers where injection failed — they fall back to the overlay.
+    var domUnavailable = Set<String>()
+
     /// Last moment each rendered line was confirmed still valid by the fast
     /// invalidation pass. Kept out of OverlayLine so refreshing it can't churn
     /// the render state. A line not confirmed within the TTL is dropped.
@@ -150,6 +157,12 @@ struct CaptureFeature {
     /// Fast pass: the window layout itself changed (move/resize/close/space),
     /// so every rendered line is suspect.
     case invalidateAll
+    /// DOM mode: a browser page is now translated in place.
+    case domPageTranslated(bundleID: String, nodes: Int, ms: Double)
+    /// DOM mode: injection is unavailable for this browser; use the overlay.
+    case domUnavailable(bundleID: String)
+    /// DOM mode: fold newly translated strings into the shared cache.
+    case domCacheUpdate([TranslationCacheKey: String])
     case toggleLiveRequested
     case toggleLiveOverlayRequested
     case translationCompleted
@@ -158,6 +171,7 @@ struct CaptureFeature {
   }
 
   @Dependency(\.axReader) var axReader
+  @Dependency(\.browserBridge) var browserBridge
   @Dependency(\.continuousClock) var clock
   @Dependency(\.languageDetection) var languageDetection
   @Dependency(\.ocr) var ocr
@@ -185,12 +199,19 @@ struct CaptureFeature {
         state.isPreparingRecognition = false
         state.lastError = nil
         state.translationUnavailable = false
+        let ownedOnDismiss = state.domOwnedBrowsers
+        state.domOwnedBrowsers = []
         return .merge(
           .cancel(id: CancelID.live),
           .cancel(id: CancelID.invalidation),
+          .cancel(id: CancelID.domTranslate),
           .cancel(id: CancelID.translation),
           .cancel(id: CancelID.preTranslate),
           .cancel(id: CancelID.background),
+          .run { [browserBridge] _ in
+            await DOMOwnership.shared.releaseAll()
+            for bundleID in ownedOnDismiss { await browserBridge.revert(bundleID) }
+          },
           // Electron apps we bridged think a screen reader is attached; the
           // session is over, so let them drop screen-reader mode.
           .run { [axReader] _ in await axReader.releaseAllBridges() }
@@ -310,6 +331,170 @@ struct CaptureFeature {
           return .merge(
             .cancel(id: CancelID.translation),
             warmUpVision(),
+            // DOM TRANSLATION LOOP — Chromium browsers only.
+            //
+            // A browser already knows its own text, so for these apps we skip
+            // capture, OCR, erase, and the overlay entirely: walk the page's
+            // text nodes, translate them with the same on-device pipeline, and
+            // write them back in place. Scrolling is native because it IS the
+            // page, and there is nothing to go stale.
+            .run { [
+              clock,
+              browserBridge,
+              translation,
+              languageDetection,
+              settings = state.$settings,
+              seedCache = state.translationCache
+            ] send in
+              var cache = seedCache
+              var unavailable = Set<String>()
+              while !Task.isCancelled {
+                let snapshot = settings.wrappedValue
+                let target = snapshot.languages.target
+                let strategy = snapshot.translation.strategy
+
+                for bundleID in visibleChromiumBundleIDs() where !unavailable.contains(bundleID) {
+                  guard await browserBridge.isDirty(bundleID) else { continue }
+                  let started = CFAbsoluteTimeGetCurrent()
+                  guard let page = await browserBridge.collect(bundleID, 400) else {
+                    unavailable.insert(bundleID)
+                    await DOMOwnership.shared.markUnavailable(bundleID)
+                    await send(.domUnavailable(bundleID: bundleID))
+                    continue
+                  }
+                  await DOMOwnership.shared.claim(bundleID)
+                  guard !page.nodes.isEmpty else { continue }
+
+                  // Viewport first: what he is reading paints before the rest.
+                  let ordered = page.nodes.sorted { lhs, rhs in
+                    lhs.inViewport && !rhs.inViewport
+                  }
+                  let sources = languageDetection.resolveSources(
+                    for: ordered.map(\.text),
+                    configured: snapshot.languages.source
+                  )
+
+                  var ready = [Int: String]()
+                  var pending = [(node: BrowserTextNode, source: Locale.Language, key: TranslationCacheKey)]()
+                  for (index, node) in ordered.enumerated() {
+                    let source = sources[index].localeLanguage
+                    guard source.languageCode != target.localeLanguage.languageCode else { continue }
+                    let key = TranslationCacheKey(
+                      source: source.maximalIdentifier,
+                      strategy: strategy,
+                      target: target.code,
+                      text: node.text
+                    )
+                    if let cached = cache[key] {
+                      if cached != node.text { ready[node.id] = cached }
+                    } else {
+                      pending.append((node, source, key))
+                    }
+                  }
+
+                  // Cache hits land immediately — this is the instant-switch
+                  // contract, identical to the overlay's.
+                  if !ready.isEmpty {
+                    _ = await browserBridge.apply(bundleID, ready)
+                  }
+                  guard !pending.isEmpty else {
+                    if !ready.isEmpty {
+                      await send(.domPageTranslated(
+                        bundleID: bundleID,
+                        nodes: ready.count,
+                        ms: (CFAbsoluteTimeGetCurrent() - started) * 1000
+                      ))
+                    }
+                    continue
+                  }
+
+                  var groups = [String: (source: Locale.Language, items: [TranslationLine])]()
+                  var keys = [UUID: (nodeID: Int, key: TranslationCacheKey)]()
+                  for item in pending {
+                    let id = UUID()
+                    keys[id] = (item.node.id, item.key)
+                    groups[item.source.maximalIdentifier, default: (item.source, [])].items
+                      .append(TranslationLine(id: id, text: item.node.text))
+                  }
+
+                  // MEASURED: Apple's on-device translation runs at roughly
+                  // 130-140 characters/second, so a first-visit page is
+                  // seconds of work no matter how the text was obtained. What
+                  // we control is WHEN it appears — so results are flushed
+                  // into the page as they stream rather than at the end, and
+                  // viewport nodes go first. The page fills in from the top
+                  // instead of sitting untranslated and then blinking.
+                  let viewportIDs = Set(ordered.filter(\.inViewport).map(\.id))
+                  var fresh = [Int: String]()
+                  var cacheDelta = [TranslationCacheKey: String]()
+                  var flushBuffer = [Int: String]()
+                  var lastFlush = CFAbsoluteTimeGetCurrent()
+                  var firstPaintMs: Double?
+
+                  for pass in 0 ... 1 {
+                    // pass 0 = what he is looking at, pass 1 = below the fold.
+                    for group in groups.values {
+                      let items = group.items.filter { line in
+                        guard let mapping = keys[line.id] else { return false }
+                        let isViewport = viewportIDs.contains(mapping.nodeID)
+                        return pass == 0 ? isViewport : !isViewport
+                      }
+                      guard !items.isEmpty else { continue }
+                      do {
+                        for try await result in translation.translateBatch(
+                          items, group.source, target.localeLanguage, strategy
+                        ) {
+                          guard let mapping = keys[result.id] else { continue }
+                          cache[mapping.key] = result.text
+                          cacheDelta[mapping.key] = result.text
+                          let original = items.first { $0.id == result.id }?.text
+                          if result.text != original {
+                            fresh[mapping.nodeID] = result.text
+                            flushBuffer[mapping.nodeID] = result.text
+                          }
+                          let now = CFAbsoluteTimeGetCurrent()
+                          if flushBuffer.count >= 8 || now - lastFlush > 0.4 {
+                            _ = await browserBridge.apply(bundleID, flushBuffer)
+                            if firstPaintMs == nil { firstPaintMs = (now - started) * 1000 }
+                            flushBuffer.removeAll(keepingCapacity: true)
+                            lastFlush = now
+                          }
+                        }
+                      } catch is CancellationError {
+                        return
+                      } catch {
+                        // Missing model for this source language: leave those
+                        // nodes alone and keep going with the others.
+                        continue
+                      }
+                    }
+                  }
+
+                  if !flushBuffer.isEmpty {
+                    _ = await browserBridge.apply(bundleID, flushBuffer)
+                    if firstPaintMs == nil {
+                      firstPaintMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
+                    }
+                  }
+                  if let firstPaintMs {
+                    Log.capture.info(
+                      "DOM first paint \(String(format: "%.0f", firstPaintMs), privacy: .public)ms, \(fresh.count, privacy: .public) nodes"
+                    )
+                  }
+                  if !cacheDelta.isEmpty {
+                    await send(.domCacheUpdate(cacheDelta))
+                  }
+                  await send(.domPageTranslated(
+                    bundleID: bundleID,
+                    nodes: ready.count + fresh.count,
+                    ms: (CFAbsoluteTimeGetCurrent() - started) * 1000
+                  ))
+                }
+                try await clock.sleep(for: .milliseconds(600))
+              }
+            }
+            .cancellable(id: CancelID.domTranslate, cancelInFlight: true),
+
             // INVALIDATION LOOP — independent of production. Its only job is
             // deleting stale lines, so it runs ~20x a second on a thumbnail
             // capture (no OCR, no AX, no translation) and never blocks on the
@@ -408,7 +593,8 @@ struct CaptureFeature {
                     overlayFrame: frame,
                     excludedWindowIDs: excludedWindowIDs,
                     previousFrameHash: lastFrameHash,
-                    styleMemo: styleMemo
+                    styleMemo: styleMemo,
+                    domOwnedBrowsers: await DOMOwnership.shared.ownedBrowsers()
                   )
                 }
                 switch result {
@@ -436,17 +622,38 @@ struct CaptureFeature {
             .cancellable(id: CancelID.live, cancelInFlight: true)
           )
         } else {
+          let ownedBrowsers = state.domOwnedBrowsers
+          state.domOwnedBrowsers = []
           return .merge(
             .cancel(id: CancelID.live),
             .cancel(id: CancelID.invalidation),
+            .cancel(id: CancelID.domTranslate),
             .cancel(id: CancelID.translation),
             .cancel(id: CancelID.preTranslate),
             // Capture stopped — release any Electron screen-reader bridges.
-            .run { [axReader] _ in await axReader.releaseAllBridges() }
+            .run { [axReader] _ in await axReader.releaseAllBridges() },
+            // Never leave a half-translated page behind.
+            .run { [browserBridge] _ in
+              await DOMOwnership.shared.releaseAll()
+              for bundleID in ownedBrowsers { await browserBridge.revert(bundleID) }
+            }
           )
         }
 
       case .targetChanged:
+        // DOM pages hold the previous language in their nodes; restore the
+        // originals so the next pass (cache-hot) repaints in the new one.
+        if !state.domOwnedBrowsers.isEmpty {
+          let owned = state.domOwnedBrowsers
+          state.domOwnedBrowsers = []
+          return .merge(
+            .run { [browserBridge] _ in
+              await DOMOwnership.shared.releaseAll()
+              for bundleID in owned { await browserBridge.revert(bundleID) }
+            },
+            .send(.retranslateVisible)
+          )
+        }
         guard state.overlayActive, !state.allDetectedLines.isEmpty else { return .none }
         // Start the pick-to-first-paint clock for the latency log.
         state.targetPickedAt = CFAbsoluteTimeGetCurrent()
@@ -539,6 +746,28 @@ struct CaptureFeature {
         state.overlayLines = []
         state.lineConfirmedAt = [:]
         return .none
+
+      case .domPageTranslated(let bundleID, let nodes, let ms):
+        state.domOwnedBrowsers.insert(bundleID)
+        state.domUnavailable.remove(bundleID)
+        Log.capture.info(
+          "DOM mode \(bundleID, privacy: .public): \(nodes, privacy: .public) nodes translated in \(String(format: "%.0f", ms), privacy: .public)ms"
+        )
+        return .none
+
+      case .domUnavailable(let bundleID):
+        guard !state.domUnavailable.contains(bundleID) else { return .none }
+        state.domUnavailable.insert(bundleID)
+        state.domOwnedBrowsers.remove(bundleID)
+        Log.capture.error(
+          "DOM mode unavailable for \(bundleID, privacy: .public) — falling back to the overlay"
+        )
+        return .none
+
+      case .domCacheUpdate(let entries):
+        state.translationCache.merge(entries) { _, new in new }
+        for key in entries.keys { state.successfulTargets.insert(key.target) }
+        return scheduleCacheSave(state)
 
       case .toggleLiveRequested:
         guard state.overlayActive else { return .none }
@@ -883,7 +1112,8 @@ struct CaptureFeature {
     overlayFrame: OverlayFrame,
     excludedWindowIDs: [CGWindowID],
     previousFrameHash: Int?,
-    styleMemo: [StyleMemoKey: OverlayLineStyle?]
+    styleMemo: [StyleMemoKey: OverlayLineStyle?],
+    domOwnedBrowsers: Set<String>
   ) async throws -> TickOutcome {
     let tickStart = CFAbsoluteTimeGetCurrent()
     // The live overlay is always placed over a region while running, so capture
@@ -946,7 +1176,16 @@ struct CaptureFeature {
 
     var axCoveredAreas = [CGRect]()
     var axAppCount = 0
-    for bundleID in appOrder {
+
+    // COEXISTENCE. A window translated in the page must never also be
+    // translated in pixels: that would double-translate and ghost. Browser
+    // windows owned by DOM mode are marked covered, so neither the AX pass
+    // nor OCR contributes anything inside them.
+    for window in windows where domOwnedBrowsers.contains(window.bundleID) {
+      axCoveredAreas.append(window.normalizedFrame)
+    }
+
+    for bundleID in appOrder where !domOwnedBrowsers.contains(bundleID) {
       guard axAppCount < 3 else { break }
       guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
       guard await AXVerdictMemory.shared.verdict(for: bundleID) == true else { continue }
@@ -1015,7 +1254,7 @@ struct CaptureFeature {
       lines.append(contentsOf: LineMerger.merge(ocrLines, pixelSize: framePixelSize))
 
       // Judge any app still unjudged, using this OCR pass as the yardstick.
-      for bundleID in appOrder.prefix(3) {
+      for bundleID in appOrder.prefix(3) where !domOwnedBrowsers.contains(bundleID) {
         guard await AXVerdictMemory.shared.verdict(for: bundleID) == nil else { continue }
         guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
         guard let axResult = await axReader.readApp(front.pid, bundleID, overlayFrame.rect) else { continue }
@@ -1172,6 +1411,29 @@ struct CaptureFeature {
       hasher.combine(Int(bounds["Height"] ?? 0))
     }
     return hasher.finalize()
+  }
+
+  /// Chromium browsers with a visible window right now — the apps DOM mode
+  /// owns. Window-list only; no AX, no capture.
+  private func visibleChromiumBundleIDs() -> [String] {
+    guard
+      let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements],
+        kCGNullWindowID
+      ) as? [[String: Any]]
+    else { return [] }
+    var seen = [String]()
+    for window in windows {
+      guard
+        let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+        let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+        let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+        ChromiumBrowsers.isSupported(bundleID),
+        !seen.contains(bundleID)
+      else { continue }
+      seen.append(bundleID)
+    }
+    return seen
   }
 
   /// Grid tiles a normalized rect touches.
