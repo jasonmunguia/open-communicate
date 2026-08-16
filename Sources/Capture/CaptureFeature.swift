@@ -15,6 +15,7 @@ struct CaptureFeature {
     case background
     case live
     case preTranslate
+    case retarget
     case translation
   }
 
@@ -116,6 +117,8 @@ struct CaptureFeature {
     case cacheWarmed(key: TranslationCacheKey, translated: String)
     case setExcludedWindowIDs([CGWindowID])
     case setLive(Bool)
+    case targetChanged
+    case retranslateVisible
     case toggleLiveRequested
     case toggleLiveOverlayRequested
     case translationCompleted
@@ -338,6 +341,66 @@ struct CaptureFeature {
             .cancel(id: CancelID.preTranslate)
           )
         }
+
+      case .targetChanged:
+        guard state.overlayActive, !state.overlayLines.isEmpty else { return .none }
+        // Instant part: swap every line to the new target's cache entry right
+        // now — hits paint immediately, misses show the bare original. The
+        // expensive part (translation sessions for the misses) is debounced so
+        // rapid switching settles on the last pick.
+        let configured = state.settings.languages.source
+        let targetLanguage = state.settings.languages.target
+        let target = targetLanguage.localeLanguage
+        let strategy = state.settings.translation.strategy
+        let sources = languageDetection.resolveSources(
+          for: state.overlayLines.map(\.sourceText),
+          configured: configured
+        )
+        for index in state.overlayLines.indices {
+          let source = sources[index].localeLanguage
+          let text = state.overlayLines[index].sourceText
+          if source.languageCode == target.languageCode {
+            state.overlayLines[index].translated = text
+          } else {
+            let key = TranslationCacheKey(
+              source: source.maximalIdentifier,
+              strategy: strategy,
+              target: targetLanguage.code,
+              text: text
+            )
+            state.overlayLines[index].translated = state.translationCache[key]
+          }
+        }
+        return .merge(
+          .cancel(id: CancelID.translation),
+          .run { [clock] send in
+            try await clock.sleep(for: .milliseconds(250))
+            await send(.retranslateVisible)
+          }
+          .cancellable(id: CancelID.retarget, cancelInFlight: true)
+        )
+
+      case .retranslateVisible:
+        guard state.overlayActive, !state.overlayLines.isEmpty else { return .none }
+        // Re-run the standard apply path on the current line set: it reuses
+        // line identity, pulls cache hits, and kicks translation batches for
+        // whatever the new target still misses.
+        let lines = state.overlayLines.map { line in
+          OCRResult.Line(
+            boundingBoxNormalized: line.box,
+            text: line.sourceText,
+            rowCount: line.rowCount,
+            isVerticalBlock: line.isVerticalBlock,
+            verticalCharScale: line.verticalCharScale
+          )
+        }
+        let synthetic = LiveCapture(
+          imageData: nil,
+          imageSize: state.imageSize,
+          result: OCRResult(lines: lines),
+          styles: state.overlayLines.map(\.style)
+        )
+        return applyOCRResult(synthetic, into: &state)
 
       case .toggleLiveRequested:
         guard state.overlayActive else { return .none }

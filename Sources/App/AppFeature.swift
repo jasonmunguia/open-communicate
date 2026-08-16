@@ -87,6 +87,17 @@ struct AppFeature {
                 globalShortcuts.setShortcut(event, shortcuts[keyPath: keyPath])
               }
             }
+          },
+          .run { [settings = state.$settings] send in
+            // Target-language changes must reach a running session immediately:
+            // the frame-hash skip means no capture tick would otherwise notice
+            // a settings-only change over a static screen.
+            var lastTarget = settings.wrappedValue.languages.target
+            for await target in Observations({ settings.wrappedValue.languages.target }) {
+              guard target != lastTarget else { continue }
+              lastTarget = target
+              await send(.capture(.targetChanged))
+            }
           }
         )
 
