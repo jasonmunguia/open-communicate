@@ -23,6 +23,44 @@ struct BrowserPage: Equatable, Sendable {
   var nodes: [BrowserTextNode]
 }
 
+// MARK: - BrowserEngineStatus
+
+/// State of the browser's own on-device Translator for the current pair.
+struct BrowserEngineStatus: Equatable, Sendable {
+  /// Chromium 138+ exposes the Translator API at all.
+  var supported = false
+  /// "available" | "downloadable" | "downloading" | "unavailable" | "unknown"
+  var availability = "unknown"
+  /// A translator object exists and can translate right now.
+  var ready = false
+  /// idle | probing | awaiting-gesture | downloading | ready | error | dismissed
+  var state = "idle"
+  var progress = 0
+  var error: String?
+
+  /// The model is usable but needs Jason's one-time click to download, which
+  /// injected JavaScript cannot supply — only a real user gesture can.
+  var needsGesture: Bool {
+    supported && !ready && (availability == "downloadable" || availability == "downloading")
+  }
+}
+
+// MARK: - BrowserEngineJob
+
+struct BrowserEngineJob: Equatable, Sendable {
+  var done = true
+  var applied = 0
+  var total = 0
+  var chars = 0
+  var ms = 0
+  /// Original -> translation, so engine output feeds the same shared cache.
+  var results: [String: String] = [:]
+
+  var charsPerSecond: Double {
+    ms > 0 ? Double(chars) / (Double(ms) / 1000) : 0
+  }
+}
+
 // MARK: - BrowserBridgeClient
 
 /// Translates Chromium pages in place instead of painting over them.
@@ -47,6 +85,25 @@ struct BrowserBridgeClient {
   /// Whether the page changed since the last collect (scroll, SPA re-render,
   /// lazy load), so a pass only runs when there is something to do.
   var isDirty: @Sendable (_ bundleID: String) async -> Bool = { _ in false }
+
+  /// Kick off an availability probe for the pair (async in the page).
+  var engineProbe: @Sendable (_ bundleID: String, _ source: String, _ target: String) async -> Void
+  /// Current engine state — polled, because Chromium's execute cannot await.
+  var engineStatus: @Sendable (_ bundleID: String) async -> BrowserEngineStatus = { _ in .init() }
+  /// Show the one-time enablement card. Its button click is the user gesture
+  /// the model download requires.
+  var enginePrompt: @Sendable (
+    _ bundleID: String,
+    _ source: String,
+    _ target: String,
+    _ language: String
+  ) async -> Bool = { _, _, _, _ in false }
+  /// Start an in-page translation run with the browser engine.
+  var engineTranslate: @Sendable (_ bundleID: String, _ work: [(id: Int, text: String)]) async -> Bool = { _, _ in
+    false
+  }
+  /// Poll the running engine job.
+  var engineJob: @Sendable (_ bundleID: String) async -> BrowserEngineJob = { _ in .init() }
 }
 
 extension DependencyValues {
@@ -165,6 +222,69 @@ extension BrowserBridgeClient: DependencyKey {
       else { return true }
       // No runtime installed yet reads as dirty: there is work to do.
       return (json["dirty"] as? Bool) ?? true
+    },
+    engineProbe: { bundleID, source, target in
+      let payload = "{\"source\":\"\(source)\",\"target\":\"\(target)\"}"
+      _ = await BrowserRuntime.run(bundleID: bundleID, command: "engineProbe", payload: payload)
+    },
+    engineStatus: { bundleID in
+      guard
+        let output = await BrowserRuntime.run(bundleID: bundleID, command: "engineStatus"),
+        let data = output.data(using: .utf8),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { return BrowserEngineStatus() }
+      return BrowserEngineStatus(
+        supported: json["supported"] as? Bool ?? false,
+        availability: json["availability"] as? String ?? "unknown",
+        ready: json["ready"] as? Bool ?? false,
+        state: json["state"] as? String ?? "idle",
+        progress: json["progress"] as? Int ?? 0,
+        error: json["error"] as? String
+      )
+    },
+    enginePrompt: { bundleID, source, target, language in
+      let escapedLanguage = language.replacingOccurrences(of: "\"", with: "")
+      let payload = "{\"source\":\"\(source)\",\"target\":\"\(target)\",\"language\":\"\(escapedLanguage)\"}"
+      guard
+        let output = await BrowserRuntime.run(bundleID: bundleID, command: "enginePrompt", payload: payload),
+        let data = output.data(using: .utf8),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { return false }
+      return json["shown"] as? Bool ?? false
+    },
+    engineTranslate: { bundleID, work in
+      let items = work.map { ["i": $0.id, "t": $0.text] as [String: Any] }
+      guard
+        let payload = try? JSONSerialization.data(withJSONObject: items),
+        let payloadString = String(data: payload, encoding: .utf8),
+        let output = await BrowserRuntime.run(
+          bundleID: bundleID, command: "engineTranslate", payload: payloadString
+        ),
+        let data = output.data(using: .utf8),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { return false }
+      return json["started"] as? Bool ?? false
+    },
+    engineJob: { bundleID in
+      guard
+        let output = await BrowserRuntime.run(bundleID: bundleID, command: "engineJob"),
+        let data = output.data(using: .utf8),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let job = json["job"] as? [String: Any]
+      else { return BrowserEngineJob() }
+      var results = [String: String]()
+      for entry in job["results"] as? [[String: Any]] ?? [] {
+        guard let original = entry["t"] as? String, let translated = entry["x"] as? String else { continue }
+        results[original] = translated
+      }
+      return BrowserEngineJob(
+        done: job["done"] as? Bool ?? true,
+        applied: job["applied"] as? Int ?? 0,
+        total: job["total"] as? Int ?? 0,
+        chars: job["chars"] as? Int ?? 0,
+        ms: job["ms"] as? Int ?? 0,
+        results: results
+      )
     }
   )
 }
