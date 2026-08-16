@@ -1,16 +1,17 @@
 import CoreGraphics
 import Foundation
 
-/// Samples the captured frame behind each recognized line so the overlay can
-/// paint the translation as if it were typed there natively: the line's box is
-/// filled with the surrounding background color and the text drawn in a
-/// contrast-appropriate color. A line whose surroundings are too varied for a
-/// flat fill (photos, gradients, busy art) gets nil — the renderer falls back
-/// to the glass chip.
+/// Samples the captured frame behind each recognized line for native-look
+/// rendering. Two products per line: (1) a backdrop crop of the line's own
+/// pixels (expanded past the glyph box) that the renderer blurs and feathers
+/// over the original text — background texture and gradients survive, so
+/// there is no flat-box artifact on any background, photos included; and
+/// (2) a contrast-appropriate text color from glyph-pixel analysis.
 ///
 /// Pure CoreGraphics; runs off the main actor inside the capture pipeline.
-/// Each line costs one small downsampled draw (≤ 48px on the long edge), so
-/// the pass is negligible next to OCR.
+/// Each line costs one small downsampled draw for analysis plus one
+/// downsampled crop encode for the backdrop, both memoized by the capture
+/// loop so only changed lines pay.
 enum LineStyleSampler {
 
   // MARK: Internal
@@ -25,13 +26,13 @@ enum LineStyleSampler {
   /// how large the source box is.
   private static let sampleExtent = 48
 
-  /// Average per-channel standard deviation (0–1) of the ring pixels above
-  /// which the background is considered too busy for a flat fill.
-  private static let varianceLimit = 0.075
-
   /// Minimum luminance separation between sampled text and background; below
   /// it the glyph sample is distrusted and black/white is used instead.
   private static let contrastFloor = 0.28
+
+  /// Height cap (pixels) for the backdrop crop — it gets blurred anyway, so
+  /// encoding it small keeps the per-tick cost trivial.
+  private static let backdropMaxHeight: CGFloat = 96
 
   /// Single-line sampling — exposed so the capture loop can re-sample only the
   /// lines whose text or frame actually changed and reuse memoized styles for
@@ -85,7 +86,6 @@ enum LineStyleSampler {
     let innerY1 = Int((box.maxY - expanded.minY) / expanded.height * CGFloat(h))
 
     var ringSum = (r: 0.0, g: 0.0, b: 0.0)
-    var ringSquares = (r: 0.0, g: 0.0, b: 0.0)
     var ringCount = 0
     var inner = [(r: Double, g: Double, b: Double)]()
     inner.reserveCapacity(w * h / 2)
@@ -100,7 +100,6 @@ enum LineStyleSampler {
           inner.append((r, g, b))
         } else {
           ringSum.r += r; ringSum.g += g; ringSum.b += b
-          ringSquares.r += r * r; ringSquares.g += g * g; ringSquares.b += b * b
           ringCount += 1
         }
       }
@@ -109,15 +108,6 @@ enum LineStyleSampler {
 
     let n = Double(ringCount)
     let mean = (r: ringSum.r / n, g: ringSum.g / n, b: ringSum.b / n)
-    // Average per-channel variance of the ring — high means the surroundings
-    // aren't flat and a solid fill would look like a patch, not native text.
-    let variance = (
-      (ringSquares.r / n - mean.r * mean.r)
-        + (ringSquares.g / n - mean.g * mean.g)
-        + (ringSquares.b / n - mean.b * mean.b)
-    ) / 3
-    guard variance.squareRoot() <= varianceLimit else { return nil }
-
     let background = LineColor(red: mean.r, green: mean.g, blue: mean.b)
 
     // Glyph color: the quartile of inner pixels farthest from the background
@@ -138,7 +128,49 @@ enum LineStyleSampler {
     if abs(text.luminance - background.luminance) < contrastFloor {
       text = background.luminance > 0.5 ? .black : .white
     }
-    return OverlayLineStyle(background: background, text: text)
+
+    // Backdrop: the line's own pixels, expanded past the glyphs so the
+    // renderer's blur + feather zone lies outside the text and blends into
+    // the true surroundings with no visible boundary.
+    var backdrop: Data?
+    var backdropBox: CGRect?
+    let blurPad = min(48, max(6, box.height * 0.6))
+    let blurRect = box.insetBy(dx: -blurPad, dy: -blurPad)
+      .intersection(CGRect(x: 0, y: 0, width: width, height: height))
+    if blurRect.width >= 4, blurRect.height >= 4, let blurCrop = image.cropping(to: blurRect) {
+      let downscale = min(1, backdropMaxHeight / blurRect.height)
+      let bw = max(8, Int(blurRect.width * downscale))
+      let bh = max(8, Int(blurRect.height * downscale))
+      if
+        let space = CGColorSpace(name: CGColorSpace.sRGB),
+        let backdropContext = CGContext(
+          data: nil,
+          width: bw,
+          height: bh,
+          bitsPerComponent: 8,
+          bytesPerRow: bw * 4,
+          space: space,
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+      {
+        backdropContext.interpolationQuality = .medium
+        backdropContext.draw(blurCrop, in: CGRect(x: 0, y: 0, width: bw, height: bh))
+        backdrop = backdropContext.makeImage()?.pngData
+        backdropBox = CGRect(
+          x: blurRect.minX / width,
+          y: blurRect.minY / height,
+          width: blurRect.width / width,
+          height: blurRect.height / height
+        )
+      }
+    }
+
+    return OverlayLineStyle(
+      background: background,
+      text: text,
+      backdrop: backdrop,
+      backdropBox: backdropBox
+    )
   }
 
   private static func distance(

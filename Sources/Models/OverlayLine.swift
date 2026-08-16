@@ -21,14 +21,19 @@ struct LineColor: Equatable, Sendable {
 
 // MARK: - OverlayLineStyle
 
-/// Native-look rendering colors for one line: fill the box with the sampled
-/// surrounding background and draw the translation in a contrasting color, so
-/// on flat UI backgrounds the text reads as typed there natively. Absent when
-/// the background was too varied to fake (photos) — renderer falls back to
-/// the glass chip.
+/// Native-look rendering data for one line: a backdrop crop of the line's own
+/// pixels (the renderer blurs + feathers it over the original glyphs, so any
+/// background texture survives — no flat-box artifact) plus a
+/// contrast-appropriate text color from glyph analysis.
 struct OverlayLineStyle: Equatable, Sendable {
+  /// Ring-mean background color — retained for text-contrast fallback.
   var background: LineColor
   var text: LineColor
+  /// PNG of the captured pixels around the line (expanded past the glyphs),
+  /// downsampled — the blur-inpainting source.
+  var backdrop: Data?
+  /// Where `backdrop` maps on the frame (normalized, top-left origin).
+  var backdropBox: CGRect?
 }
 
 // MARK: - OverlayLine

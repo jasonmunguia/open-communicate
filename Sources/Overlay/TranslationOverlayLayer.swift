@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Draws each translated line at its source bounding box, sized to that box's
@@ -11,7 +12,48 @@ struct TranslationOverlayLayer: View {
 
   var body: some View {
     GeometryReader { proxy in
-      chips(in: proxy.size)
+      ZStack(alignment: .topLeading) {
+        // All backdrops under all text: overlapping lines must never put one
+        // line's blur patch over another line's translation.
+        backdrops(in: proxy.size)
+        chips(in: proxy.size)
+      }
+    }
+  }
+
+  /// Blur inpainting: each line's own captured pixels, blurred hard enough to
+  /// dissolve the glyphs and alpha-feathered at the edges, so the patch blends
+  /// into the surrounding (sharp, identical) content with no visible boundary.
+  /// Background texture and gradients survive — this works on photos too.
+  @ViewBuilder
+  private func backdrops(in size: CGSize) -> some View {
+    ForEach(lines) { line in
+      if
+        let style = line.style,
+        let data = style.backdrop,
+        let bbox = style.backdropBox,
+        let nsImage = NSImage(data: data)
+      {
+        let w = max(1, bbox.width * size.width)
+        let h = max(1, bbox.height * size.height)
+        let lineHeight = max(1, line.box.height * size.height / CGFloat(max(1, line.rowCount)))
+        let blurRadius = min(24, max(3, lineHeight * 0.6))
+        let feather = min(14, max(3, lineHeight * 0.35))
+        Image(nsImage: nsImage)
+          .resizable()
+          .interpolation(.medium)
+          .frame(width: w, height: h)
+          .blur(radius: blurRadius)
+          .mask(
+            Rectangle()
+              .fill(.black)
+              .padding(feather)
+              .blur(radius: feather)
+          )
+          .frame(width: w, height: h)
+          .position(x: bbox.midX * size.width, y: bbox.midY * size.height)
+          .allowsHitTesting(false)
+      }
     }
   }
 
@@ -85,16 +127,11 @@ struct TranslationOverlayLayer: View {
   @ViewBuilder
   private func background(for line: OverlayLine, cornerRadius: CGFloat, label: some View) -> some View {
     if let style = line.style {
-      // Native look: the box is filled with the color sampled around the
-      // original text and the translation drawn in the sampled glyph color —
-      // on a flat UI background it reads as if typed there. A near-square
-      // corner keeps the fill invisible against the matching background.
+      // Native look: the blurred backdrop (drawn in the layer below) already
+      // dissolved the original glyphs, so the text needs no box of its own —
+      // just the sampled glyph color. No chip, no boundary.
       label
         .foregroundStyle(Color(red: style.text.red, green: style.text.green, blue: style.text.blue))
-        .background(
-          Color(red: style.background.red, green: style.background.green, blue: style.background.blue),
-          in: RoundedRectangle(cornerRadius: 3, style: .continuous)
-        )
     } else if glass {
       label
         .foregroundStyle(line.translated == nil ? .secondary : .primary)
