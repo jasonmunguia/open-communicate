@@ -110,6 +110,14 @@ enum LineStyleSampler {
     let mean = (r: ringSum.r / n, g: ringSum.g / n, b: ringSum.b / n)
     let background = LineColor(red: mean.r, green: mean.g, blue: mean.b)
 
+    // Black-bar guard. A patch with no measurable contrast anywhere has no
+    // glyphs to erase — it is a blank area or, worse, a failed (all-black)
+    // capture frame. Compositing anything there produces the dark rectangle
+    // seen in WhatsApp, so this line gets no patch at all and the caller
+    // skips drawing it rather than stamping a rect over live content.
+    let peakContrast = inner.map { distance($0, from: mean) }.max() ?? 0
+    guard peakContrast > 0.0015 else { return nil }
+
     // Glyph color: the quartile of inner pixels farthest from the background
     // is dominated by the strokes; average it. (The rest is the inter-glyph
     // background, which sits near the ring mean.)

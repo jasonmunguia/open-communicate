@@ -32,7 +32,12 @@ struct TranslationOverlayLayer: View {
         let style = line.style,
         let data = style.backdrop,
         let bbox = style.backdropBox,
-        let nsImage = NSImage(data: data)
+        bbox.width > 0,
+        bbox.height > 0,
+        let nsImage = NSImage(data: data),
+        // Degenerate decode — never composite an empty rectangle.
+        nsImage.size.width > 0,
+        nsImage.size.height > 0
       {
         let w = max(1, bbox.width * size.width)
         let h = max(1, bbox.height * size.height)

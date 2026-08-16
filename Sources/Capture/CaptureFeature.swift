@@ -596,6 +596,10 @@ struct CaptureFeature {
     // target language shows its source text instead of being translated.
     let lineSources = languageDetection.resolveSources(for: result.lines.map(\.text), configured: configured)
 
+    // Whether pixel sampling ran for this capture: only then does a nil style
+    // mean "unusable patch" (the region-capture path samples nothing).
+    let sampledStyles = !capture.styles.isEmpty
+
     // Reuse line identity when the source text matches the previous OCR
     // pass, so SwiftUI's transitions stay stable across live captures.
     let previousByText = Dictionary(grouping: state.overlayLines, by: \.sourceText)
@@ -634,6 +638,10 @@ struct CaptureFeature {
       // Freshly sampled every tick — the pixels behind a line can change
       // (window moved, theme switched) even when its text didn't.
       let style = index < capture.styles.count ? capture.styles[index] : nil
+      // No usable patch (degenerate crop, or a blank/failed capture area with
+      // no measurable contrast) — draw nothing rather than stamp a rectangle
+      // of guessed background over live content.
+      if sampledStyles, style == nil { continue }
 
       var overlayLine: OverlayLine
       if var bucket = reused[line.text], let recycled = bucket.popLast() {
