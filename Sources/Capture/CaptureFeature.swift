@@ -900,6 +900,8 @@ struct CaptureFeature {
     // fast tick. OCR verdict: ZERO AX contact from then on — Electron apps
     // flip into screen-reader mode when an assistive client reads their tree,
     // so the app under the overlay must never be touched once OCR won.
+    let framePixelSize = CGSize(width: image.width, height: image.height)
+
     // PER-WINDOW SOURCING. The whole screen is not one app: each visible
     // window is sourced from the app that owns it (AX where that app's
     // verdict qualifies, pixels otherwise), lines are clipped to the window's
@@ -971,7 +973,9 @@ struct CaptureFeature {
         )
       }
       guard !kept.isEmpty else { continue }
-      lines.append(contentsOf: kept)
+      // Chromium hands back one box per inline fragment; stitch them into
+      // real lines BEFORE translation so the engine sees sentences.
+      lines.append(contentsOf: LineMerger.merge(kept, pixelSize: framePixelSize))
       offscreen.append(contentsOf: axResult.offscreenTexts)
       axCoveredAreas.append(contentsOf: appWindowList.map(\.normalizedFrame))
       usedAX = true
@@ -989,7 +993,7 @@ struct CaptureFeature {
         let center = CGPoint(x: line.boundingBoxNormalized.midX, y: line.boundingBoxNormalized.midY)
         return !axCoveredAreas.contains { $0.contains(center) }
       }
-      lines.append(contentsOf: ocrLines)
+      lines.append(contentsOf: LineMerger.merge(ocrLines, pixelSize: framePixelSize))
 
       // Judge any app still unjudged, using this OCR pass as the yardstick.
       for bundleID in appOrder.prefix(3) {
