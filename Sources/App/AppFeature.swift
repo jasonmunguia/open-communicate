@@ -27,6 +27,8 @@ struct AppFeature {
   @Dependency(\.globalShortcuts) var globalShortcuts
   @Dependency(\.languageCatalog) var languageCatalog
   @Dependency(\.overlay) var overlay
+  @Dependency(\.translation) var translation
+  @Dependency(\.translationCacheStore) var translationCacheStore
 
   var body: some Reducer<State, Action> {
     Scope(state: \.capture, action: \.capture) {
@@ -88,7 +90,7 @@ struct AppFeature {
               }
             }
           },
-          .run { [settings = state.$settings] send in
+          .run { [settings = state.$settings, translation] send in
             // Target-language changes must reach a running session immediately:
             // the frame-hash skip means no capture tick would otherwise notice
             // a settings-only change over a static screen.
@@ -96,8 +98,42 @@ struct AppFeature {
             for await target in Observations({ settings.wrappedValue.languages.target }) {
               guard target != lastTarget else { continue }
               lastTarget = target
+              // Fire-and-forget warm: the pair's model pages in DURING the
+              // popover interaction, before any capture asks for it — detached
+              // so a slow cold load never delays the instant cache swap.
+              let snapshot = settings.wrappedValue
+              let source = snapshot.languages.source.isAuto
+                ? Language.defaultSource
+                : snapshot.languages.source
+              Task {
+                await translation.warmUp(
+                  source.localeLanguage,
+                  target.localeLanguage,
+                  snapshot.translation.strategy
+                )
+              }
               await send(.capture(.targetChanged))
             }
+          },
+          .run { [settings = state.$settings, translation] _ in
+            // Launch warm: page the current pair's model in while the user
+            // hasn't asked for anything yet.
+            let snapshot = settings.wrappedValue
+            let source = snapshot.languages.source.isAuto
+              ? Language.defaultSource
+              : snapshot.languages.source
+            await translation.warmUp(
+              source.localeLanguage,
+              snapshot.languages.target.localeLanguage,
+              snapshot.translation.strategy
+            )
+          },
+          .run { [translationCacheStore] send in
+            // Relaunches start warm: previously translated text paints from
+            // the disk cache without touching the engine.
+            let cache = await translationCacheStore.load()
+            guard !cache.isEmpty else { return }
+            await send(.capture(.cacheLoaded(cache)))
           }
         )
 

@@ -27,6 +27,66 @@ struct TranslationClient {
   ) -> AsyncThrowingStream<TranslationLine, any Error> = { _, _, _, _ in
     AsyncThrowingStream { $0.finish() }
   }
+
+  /// Pages the pair's model in before any capture needs it: runs a throwaway
+  /// translation and parks the session in a small LRU so recently used pairs
+  /// stay resident. Fire-and-forget; failures (missing model) are silent.
+  var warmUp: @Sendable (
+    _ source: Locale.Language,
+    _ target: Locale.Language,
+    _ strategy: TranslationStrategy
+  ) async -> Void
+}
+
+// MARK: - WarmSessionPool
+
+/// Keeps recently used translation sessions alive so the daemon holds their
+/// models resident. The pooled sessions are used ONLY as keep-warm anchors —
+/// batches still create their own session (safe under cancellation and
+/// concurrency); with the model already paged in, session setup is cheap.
+private actor WarmSessionPool {
+  static let shared = WarmSessionPool()
+
+  private var sessions = [String: TranslationSession]()
+  private var order = [String]()
+  private let capacity = 4
+
+  func warm(source: Locale.Language, target: Locale.Language, strategy: TranslationStrategy) async {
+    let key = "\(source.maximalIdentifier)->\(target.maximalIdentifier)#\(strategy)"
+    if sessions[key] != nil {
+      order.removeAll { $0 == key }
+      order.append(key)
+      return
+    }
+    let start = ContinuousClock.now
+    let session =
+      if #available(macOS 26.4, *) {
+        TranslationSession(installedSource: source, target: target, preferredStrategy: strategy.sessionStrategy)
+      } else {
+        TranslationSession(installedSource: source, target: target)
+      }
+    do {
+      // The throwaway forces the daemon to page the pair's model in NOW —
+      // during the popover interaction — instead of on the first capture.
+      _ = try await session.translate("hello")
+      sessions[key] = session
+      order.append(key)
+      if order.count > capacity, let evicted = order.first {
+        order.removeFirst()
+        sessions[evicted]?.cancel()
+        sessions[evicted] = nil
+      }
+      let elapsed = start.duration(to: .now)
+      Log.translation.info(
+        "Warmed \(key, privacy: .public) in \(elapsed.loggedSeconds, privacy: .public)s (pool \(self.order.count, privacy: .public))"
+      )
+    } catch {
+      session.cancel()
+      Log.translation.info(
+        "Warm-up \(key, privacy: .public) failed (model likely not installed): \(error.localizedDescription, privacy: .public)"
+      )
+    }
+  }
 }
 
 // MARK: DependencyKey
@@ -76,6 +136,9 @@ extension TranslationClient: DependencyKey {
           task.cancel()
         }
       }
+    },
+    warmUp: { source, target, strategy in
+      await WarmSessionPool.shared.warm(source: source, target: target, strategy: strategy)
     }
   )
 }

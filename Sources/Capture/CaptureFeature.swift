@@ -13,6 +13,7 @@ struct CaptureFeature {
 
   enum CancelID {
     case background
+    case cacheSave
     case live
     case preTranslate
     case retarget
@@ -53,7 +54,7 @@ struct CaptureFeature {
     var offscreenTexts = [String]()
   }
 
-  struct TranslationCacheKey: Hashable, Sendable {
+  struct TranslationCacheKey: Codable, Hashable, Sendable {
     var source: String
     var strategy: TranslationStrategy
     var target: String
@@ -103,6 +104,9 @@ struct CaptureFeature {
     /// a per-line source-model gap — skip it silently (the line keeps its
     /// source text) instead of bannering the whole overlay.
     var successfulTargets = Set<String>()
+    /// When the user last picked a target language — start of the
+    /// pick-to-first-paint latency measurement logged on the next response.
+    var targetPickedAt: Double?
 
     @Shared(.overlayFrame) var overlayFrame
     @Shared(.settings) var settings
@@ -119,6 +123,7 @@ struct CaptureFeature {
     case liveSelectRequested
     case overlayPlaced(CGRect)
     case preTranslate([String])
+    case cacheLoaded([TranslationCacheKey: String])
     case cacheWarmed(key: TranslationCacheKey, translated: String)
     case setExcludedWindowIDs([CGWindowID])
     case setLive(Bool)
@@ -139,6 +144,7 @@ struct CaptureFeature {
   @Dependency(\.regionSelector) var regionSelector
   @Dependency(\.screenCapture) var screenCapture
   @Dependency(\.translation) var translation
+  @Dependency(\.translationCacheStore) var translationCacheStore
   @Dependency(\.uuid) var uuid
 
   var body: some Reducer<State, Action> {
@@ -356,6 +362,8 @@ struct CaptureFeature {
 
       case .targetChanged:
         guard state.overlayActive, !state.allDetectedLines.isEmpty else { return .none }
+        // Start the pick-to-first-paint clock for the latency log.
+        state.targetPickedAt = CFAbsoluteTimeGetCurrent()
         // Instant part: swap every line to the new target's cache entry right
         // now — hits paint immediately, misses show the bare original. The
         // expensive part (translation sessions for the misses) is debounced so
@@ -382,6 +390,16 @@ struct CaptureFeature {
             )
             state.overlayLines[index].translated = state.translationCache[key]
           }
+        }
+        let cacheHits = state.overlayLines.filter { $0.translated != nil }.count
+        if cacheHits > 0 {
+          let lineCount = state.overlayLines.count
+          let elapsed = (CFAbsoluteTimeGetCurrent() - (state.targetPickedAt ?? 0)) * 1000
+          let formatted = String(format: "%.1f", elapsed)
+          Log.translation.info(
+            "Target switch: \(cacheHits, privacy: .public)/\(lineCount, privacy: .public) lines painted from cache in \(formatted, privacy: .public)ms"
+          )
+          state.targetPickedAt = nil
         }
         return .merge(
           .cancel(id: CancelID.translation),
@@ -470,14 +488,19 @@ struct CaptureFeature {
         }
         .cancellable(id: CancelID.preTranslate, cancelInFlight: true)
 
+      case .cacheLoaded(let loaded):
+        // In-memory entries win — they're newer than anything on disk.
+        state.translationCache.merge(loaded) { current, _ in current }
+        return .none
+
       case .cacheWarmed(let key, let translated):
         state.translationCache[key] = translated
         state.successfulTargets.insert(key.target)
-        return .none
+        return scheduleCacheSave(state)
 
       case .translationCompleted:
         state.isTranslating = false
-        return .none
+        return scheduleCacheSave(state)
 
       case .translationFailed(let message, let target):
         // Evidence gate: once anything has translated INTO this target, its
@@ -495,6 +518,13 @@ struct CaptureFeature {
         // A real translation arrived — the model is installed after all.
         state.translationUnavailable = false
         state.successfulTargets.insert(key.target)
+        if let pickedAt = state.targetPickedAt {
+          let elapsed = (CFAbsoluteTimeGetCurrent() - pickedAt) * 1000
+          Log.translation.info(
+            "First engine line painted \(String(format: "%.0f", elapsed), privacy: .public)ms after target pick"
+          )
+          state.targetPickedAt = nil
+        }
         if let index = state.overlayLines.firstIndex(where: { $0.id == lineID }) {
           if translated == state.overlayLines[index].sourceText {
             // Identity translation — rendering it adds nothing; drop the line
@@ -517,6 +547,17 @@ struct CaptureFeature {
   /// usually removes — the wait that follows. Cheap when it's already warm.
   private func warmUpVision() -> Effect<Action> {
     .run { [ocr] _ in await ocr.warmUp() }
+  }
+
+  /// Debounced disk write of the translation cache — coalesces the per-line
+  /// response bursts into one save two seconds after the last change.
+  private func scheduleCacheSave(_ state: State) -> Effect<Action> {
+    let snapshot = state.translationCache
+    return .run { [translationCacheStore, clock] _ in
+      try await clock.sleep(for: .seconds(2))
+      await translationCacheStore.save(snapshot)
+    }
+    .cancellable(id: CancelID.cacheSave, cancelInFlight: true)
   }
 
   /// Whether a line is worth translating at all: at least two characters and
@@ -563,8 +604,9 @@ struct CaptureFeature {
     var reused = previousByText
     var newLines = [OverlayLine]()
     var keys = [UUID: TranslationCacheKey]()
-    // Pending translations grouped by source language (one session per group).
-    var groups = [String: (source: Locale.Language, items: [TranslationLine])]()
+    // Pending translations grouped by source language, each tagged with its
+    // vertical position so batches can paint top-to-bottom.
+    var groups = [String: (source: Locale.Language, items: [(line: TranslationLine, y: CGFloat)])]()
 
     for (index, line) in result.lines.enumerated() {
       // Noise filter: nothing draws where translation adds nothing — symbol
@@ -621,8 +663,10 @@ struct CaptureFeature {
       newLines.append(overlayLine)
       if overlayLine.translated == nil {
         keys[overlayLine.id] = key
-        groups[source.maximalIdentifier, default: (source, [])].items
-          .append(TranslationLine(id: overlayLine.id, text: overlayLine.sourceText))
+        groups[source.maximalIdentifier, default: (source, [])].items.append((
+          line: TranslationLine(id: overlayLine.id, text: overlayLine.sourceText),
+          y: overlayLine.box.minY
+        ))
       }
     }
 
@@ -664,19 +708,34 @@ struct CaptureFeature {
     let batches = Array(groups.values)
     let targetCode = targetLanguage.code
     let translate = Effect<Action>.run { send in
-      // One session per source language; chips update as results stream back.
-      // translationCompleted clears the spinner once every batch finishes.
+      // Chips update as results stream back; translationCompleted clears the
+      // spinner once every batch finishes. Each language group is sorted
+      // top-to-bottom and split into a small first chunk plus larger rest, so
+      // the text at the top of the screen — what the user is reading — paints
+      // from the first, fastest round-trip instead of waiting on one big batch.
       await withTaskGroup(of: Void.self) { group in
         for batch in batches {
           group.addTask {
-            do {
-              for try await result in translation.translateBatch(batch.items, batch.source, target, strategy) {
-                if let key = keys[result.id] {
-                  await send(.translationResponse(lineID: result.id, key: key, translated: result.text))
+            let ordered = batch.items.sorted { $0.y < $1.y }.map(\.line)
+            var chunks = [Array(ordered.prefix(12))]
+            var rest = Array(ordered.dropFirst(12))
+            while !rest.isEmpty {
+              chunks.append(Array(rest.prefix(48)))
+              rest.removeFirst(min(48, rest.count))
+            }
+            for chunk in chunks where !chunk.isEmpty {
+              do {
+                for try await result in translation.translateBatch(chunk, batch.source, target, strategy) {
+                  if let key = keys[result.id] {
+                    await send(.translationResponse(lineID: result.id, key: key, translated: result.text))
+                  }
                 }
+              } catch is CancellationError {
+                return
+              } catch {
+                await send(.translationFailed(message: error.localizedDescription, target: targetCode))
+                return
               }
-            } catch {
-              await send(.translationFailed(message: error.localizedDescription, target: targetCode))
             }
           }
         }
