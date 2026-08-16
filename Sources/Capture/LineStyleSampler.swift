@@ -138,7 +138,9 @@ enum LineStyleSampler {
     var backdrop: Data?
     var backdropBox: CGRect?
     var erased = false
-    let patchPad: CGFloat = min(48, max(6, box.height * 0.6))
+    // Generous pad: the ink-extent scan can only find leftover glyph tails
+    // that lie inside the patch, so the patch must reach past the reported box.
+    let patchPad: CGFloat = min(64, max(10, box.height * 0.9))
     let patchRect = box.insetBy(dx: -patchPad, dy: -patchPad)
       .intersection(CGRect(x: 0, y: 0, width: width, height: height))
     if patchRect.width >= 4, patchRect.height >= 4, let patchCrop = image.cropping(to: patchRect) {
@@ -228,36 +230,94 @@ enum LineStyleSampler {
     let iy1 = min(h, Int((box.maxY - rect.minY) * sy) + 2)
     guard ix1 > ix0, iy1 > iy0 else { return nil }
 
-    // 1) Classify by nearest centroid.
+    // 1) Classify the WHOLE patch by nearest centroid. Reported text boxes
+    // under-report real ink (OCR tightness, AX frames), so the mask must be
+    // able to see glyph pixels outside the box — that leftover ink is what
+    // produced the "structure"/"ture" double-vision tails.
     var mask = [Bool](repeating: false, count: w * h)
-    var maskedCount = 0
-    for y in iy0 ..< iy1 {
-      for x in ix0 ..< ix1 {
+    var columnInk = [Int](repeating: 0, count: w)
+    var rowInk = [Int](repeating: 0, count: h)
+    for y in 0 ..< h {
+      for x in 0 ..< w {
         let offset = (y * w + x) * 4
         let r = Double(px[offset]) / 255
         let g = Double(px[offset + 1]) / 255
         let b = Double(px[offset + 2]) / 255
-        let dGlyph = distance((r, g, b), from: glyph)
-        let dBackground = distance((r, g, b), from: background)
-        if dGlyph < dBackground {
+        if distance((r, g, b), from: glyph) < distance((r, g, b), from: background) {
           mask[y * w + x] = true
+          columnInk[x] += 1
+          rowInk[y] += 1
+        }
+      }
+    }
+
+    // 2) Ink extent: grow the reported box outward while ink continues, and
+    // stop after a run of clear columns/rows — that gap is the boundary
+    // between this line and its neighbours, so nothing next door is touched.
+    let gap = max(2, Int(Double(h) * 0.12))
+    var ex0 = ix0
+    var run = 0
+    var x = ix0 - 1
+    while x >= 0, run < gap {
+      run = columnInk[x] > 0 ? 0 : run + 1
+      if columnInk[x] > 0 { ex0 = x }
+      x -= 1
+    }
+    var ex1 = ix1
+    run = 0
+    x = ix1
+    while x < w, run < gap {
+      run = columnInk[x] > 0 ? 0 : run + 1
+      if columnInk[x] > 0 { ex1 = x + 1 }
+      x += 1
+    }
+    var ey0 = iy0
+    run = 0
+    var y = iy0 - 1
+    while y >= 0, run < gap {
+      run = rowInk[y] > 0 ? 0 : run + 1
+      if rowInk[y] > 0 { ey0 = y }
+      y -= 1
+    }
+    var ey1 = iy1
+    run = 0
+    y = iy1
+    while y < h, run < gap {
+      run = rowInk[y] > 0 ? 0 : run + 1
+      if rowInk[y] > 0 { ey1 = y + 1 }
+      y += 1
+    }
+    // Epsilon so anti-aliased tips right at the extent are included.
+    ex0 = max(0, ex0 - 1)
+    ey0 = max(0, ey0 - 1)
+    ex1 = min(w, ex1 + 1)
+    ey1 = min(h, ey1 + 1)
+    guard ex1 > ex0, ey1 > ey0 else { return nil }
+
+    // Confine erasure to that extent — mask outside it belongs to neighbours.
+    var maskedCount = 0
+    for py in 0 ..< h {
+      for px2 in 0 ..< w where mask[py * w + px2] {
+        if px2 < ex0 || px2 >= ex1 || py < ey0 || py >= ey1 {
+          mask[py * w + px2] = false
+        } else {
           maskedCount += 1
         }
       }
     }
     // Sanity: a plausible text zone is a few percent strokes; near-zero means
     // nothing to erase, most-of-zone means the classification is wrong.
-    let fraction = Double(maskedCount) / Double(max(1, (ix1 - ix0) * (iy1 - iy0)))
+    let fraction = Double(maskedCount) / Double(max(1, (ex1 - ex0) * (ey1 - ey0)))
     guard fraction > 0.005, fraction < 0.65 else { return nil }
 
-    // 2) Dilate 1px to catch anti-aliased fringes.
+    // 3) Dilate 1px to catch anti-aliased fringes.
     var dilated = mask
-    for y in iy0 ..< iy1 {
-      for x in ix0 ..< ix1 where mask[y * w + x] {
-        if x > 0 { dilated[y * w + x - 1] = true }
-        if x < w - 1 { dilated[y * w + x + 1] = true }
-        if y > 0 { dilated[(y - 1) * w + x] = true }
-        if y < h - 1 { dilated[(y + 1) * w + x] = true }
+    for py in ey0 ..< ey1 {
+      for px2 in ex0 ..< ex1 where mask[py * w + px2] {
+        if px2 > 0 { dilated[py * w + px2 - 1] = true }
+        if px2 < w - 1 { dilated[py * w + px2 + 1] = true }
+        if py > 0 { dilated[(py - 1) * w + px2] = true }
+        if py < h - 1 { dilated[(py + 1) * w + px2] = true }
       }
     }
 
@@ -320,9 +380,10 @@ enum LineStyleSampler {
       tileColor[t * 3 + 2] = background.b * 255
     }
 
-    // 4) Fill masked pixels: bilinear interpolation between tile centers.
-    for y in iy0 ..< iy1 {
-      for x in ix0 ..< ix1 where dilated[y * w + x] {
+    // 4) Fill masked pixels across the full ink extent: bilinear interpolation
+    // between tile centers.
+    for y in ey0 ..< ey1 {
+      for x in ex0 ..< ex1 where dilated[y * w + x] {
         let fx = (Double(x) - Double(tile) / 2) / Double(tile)
         let fy = (Double(y) - Double(tile) / 2) / Double(tile)
         let tx0 = min(tw - 1, max(0, Int(fx.rounded(.down))))
