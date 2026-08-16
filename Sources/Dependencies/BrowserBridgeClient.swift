@@ -31,10 +31,45 @@ struct BrowserPage: Equatable, Sendable {
 /// rather than whatever happens to be frontmost.
 struct BrowserWindowRef: Equatable, Sendable {
   var index: Int
-  /// Window frame in CG space (top-left origin), used to correlate the
-  /// scripting window with the on-screen window inventory.
-  var frame: CGRect
+  /// Frame in CG space, when the browser exposes `bounds`. Arc does NOT —
+  /// its scripting dictionary is a subset of Chrome's — so this is optional
+  /// and correlation falls back to the window title.
+  var frame: CGRect?
+  /// Window title, which on Arc matches CGWindowList's kCGWindowName exactly
+  /// and is therefore the reliable correlation key there.
+  var title: String?
+  /// Arc exposes both of these; they let us skip hidden windows cheaply even
+  /// when frame correlation is unavailable.
+  var visible: Bool?
+  var minimized: Bool?
+  /// Whether the activeTab specifier chain resolves for this window.
   var reachable: Bool
+}
+
+// MARK: - BrowserCapabilities
+
+/// What a given browser's scripting dictionary actually supports. Chromium
+/// lineage does NOT imply Chrome's dictionary: Arc omits `bounds` entirely.
+/// Probed once per browser per session and logged, so the next unknown
+/// browser is diagnosable from the log instead of a live session.
+struct BrowserCapabilities: Equatable, Sendable {
+  var windowCount = 0
+  var bounds = false
+  var title = false
+  var visible = false
+  var minimized = false
+  var activeTab = false
+
+  /// How windows will be matched to the on-screen inventory.
+  var matchStrategy: String {
+    if bounds { return "bounds" }
+    if title { return "title" }
+    return "order"
+  }
+
+  var summary: String {
+    "windows=\(windowCount) bounds=\(bounds) title=\(title) visible=\(visible) minimized=\(minimized) activeTab=\(activeTab)"
+  }
 }
 
 // MARK: - BrowserEngineStatus
@@ -124,7 +159,9 @@ struct BrowserBridgeClient {
   /// Every window the browser's scripting bridge exposes, with its frame.
   /// Windows visible on screen but ABSENT here cannot be reached and must be
   /// left to the overlay.
-  var listWindows: @Sendable (_ bundleID: String) async -> [BrowserWindowRef] = { _ in [] }
+  var listWindows: @Sendable (_ bundleID: String) async -> ([BrowserWindowRef], BrowserCapabilities) = { _ in
+    ([], BrowserCapabilities())
+  }
 }
 
 extension DependencyValues {
@@ -337,22 +374,49 @@ private enum BrowserRuntime {
 
   /// Every window the browser's scripting bridge exposes. Pure JXA — no page
   /// injection — so it is safe to call on a browser we may not translate.
-  static func listWindows(bundleID: String) async -> [BrowserWindowRef] {
-    guard let appName = ChromiumBrowsers.byBundleID[bundleID] else { return [] }
+  /// Every window the browser's scripting bridge exposes, plus the capability
+  /// set discovered while asking. Pure JXA property reads — no page injection
+  /// — and EVERY property access is wrapped, because an unsupported property
+  /// throws rather than returning nil and would otherwise abort the script.
+  static func listWindows(bundleID: String) async -> ([BrowserWindowRef], BrowserCapabilities) {
+    guard let appName = ChromiumBrowsers.byBundleID[bundleID] else { return ([], BrowserCapabilities()) }
     let host = """
-    var app = Application(\(jsonQuoted(appName)));
-    if (!app.running()) { throw new Error('not running'); }
-    var out = [];
-    var ws = app.windows;
-    for (var i = 0; i < ws.length; i++) {
-      try {
-        var b = ws[i].bounds();
-        out.push({ index: i, x: b.x, y: b.y, w: b.width, h: b.height, ok: true });
-      } catch (e) {
-        out.push({ index: i, ok: false });
-      }
+    function safe(fn, dflt) {
+      try { var v = fn(); return (v === undefined || v === null) ? dflt : v; }
+      catch (e) { return dflt; }
     }
-    JSON.stringify(out);
+    var app = Application(\(jsonQuoted(appName)));
+    // Assume running if the property is unsupported, rather than writing the
+    // browser off — Arc's dictionary omits things Chrome's has.
+    if (!safe(function () { return app.running(); }, true)) { throw new Error('not running'); }
+    var ws = safe(function () { return app.windows; }, []);
+    var count = safe(function () { return ws.length; }, 0);
+    var caps = {
+      count: count, bounds: false, title: false,
+      visible: false, minimized: false, activeTab: false
+    };
+    var out = [];
+    for (var i = 0; i < count; i++) {
+      var w = ws[i];
+      var b = safe(function () {
+        var r = w.bounds();
+        return { x: r.x, y: r.y, w: r.width, h: r.height };
+      }, null);
+      var title = safe(function () { return w.title(); }, null);
+      if (title === null) { title = safe(function () { return w.name(); }, null); }
+      var vis = safe(function () { return w.visible(); }, null);
+      var mini = safe(function () { return w.minimized(); }, null);
+      // activeTab must be used as a SPECIFIER CHAIN, never called as
+      // activeTab() — the latter throws on Arc.
+      var tabOK = safe(function () { return typeof w.activeTab.title() === 'string'; }, false);
+      if (b !== null) { caps.bounds = true; }
+      if (title !== null) { caps.title = true; }
+      if (vis !== null) { caps.visible = true; }
+      if (mini !== null) { caps.minimized = true; }
+      if (tabOK) { caps.activeTab = true; }
+      out.push({ index: i, b: b, title: title, visible: vis, minimized: mini, tab: tabOK });
+    }
+    JSON.stringify({ caps: caps, windows: out });
     """
     guard
       let output = await withCheckedContinuation({ (continuation: CheckedContinuation<String?, Never>) in
@@ -361,19 +425,38 @@ private enum BrowserRuntime {
         }
       }),
       let data = output.data(using: .utf8),
-      let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-    else { return [] }
-    return entries.compactMap { entry in
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return ([], BrowserCapabilities()) }
+
+    let rawCaps = json["caps"] as? [String: Any] ?? [:]
+    let capabilities = BrowserCapabilities(
+      windowCount: rawCaps["count"] as? Int ?? 0,
+      bounds: rawCaps["bounds"] as? Bool ?? false,
+      title: rawCaps["title"] as? Bool ?? false,
+      visible: rawCaps["visible"] as? Bool ?? false,
+      minimized: rawCaps["minimized"] as? Bool ?? false,
+      activeTab: rawCaps["activeTab"] as? Bool ?? false
+    )
+
+    let refs: [BrowserWindowRef] = (json["windows"] as? [[String: Any]] ?? []).compactMap { entry in
       guard let index = entry["index"] as? Int else { return nil }
-      let ok = entry["ok"] as? Bool ?? false
-      let frame = CGRect(
-        x: entry["x"] as? CGFloat ?? 0,
-        y: entry["y"] as? CGFloat ?? 0,
-        width: entry["w"] as? CGFloat ?? 0,
-        height: entry["h"] as? CGFloat ?? 0
+      var frame: CGRect?
+      if let b = entry["b"] as? [String: CGFloat] {
+        frame = CGRect(
+          x: b["x"] ?? 0, y: b["y"] ?? 0,
+          width: b["w"] ?? 0, height: b["h"] ?? 0
+        )
+      }
+      return BrowserWindowRef(
+        index: index,
+        frame: frame,
+        title: entry["title"] as? String,
+        visible: entry["visible"] as? Bool,
+        minimized: entry["minimized"] as? Bool,
+        reachable: entry["tab"] as? Bool ?? false
       )
-      return BrowserWindowRef(index: index, frame: frame, reachable: ok)
     }
+    return (refs, capabilities)
   }
 
   static func run(
@@ -432,10 +515,18 @@ private enum BrowserRuntime {
       return ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null));
     }
     var payload = readFile(\(jsonQuoted(jsURL.path)));
+    function safe(fn, dflt) {
+      try { var v = fn(); return (v === undefined || v === null) ? dflt : v; }
+      catch (e) { return dflt; }
+    }
     var app = Application(\(jsonQuoted(appName)));
-    if (!app.running()) { throw new Error('not running'); }
+    // Every property is wrapped: Arc's dictionary is a SUBSET of Chrome's, so
+    // an unsupported property throws rather than returning nil. Default to
+    // "assume it is running" so a browser that omits `running` still works.
+    if (!safe(function () { return app.running(); }, true)) { throw new Error('not running'); }
     var windows = app.windows;
-    if (windows.length <= \(windowIndex)) { throw new Error('window out of range'); }
+    var count = safe(function () { return windows.length; }, 0);
+    if (count <= \(windowIndex)) { throw new Error('window out of range'); }
     // The tab the user is looking at IN THIS WINDOW. Targeting windows[0]
     // translated whichever tab happened to be frontmost, which is how a
     // Google Meet tab got translated while the visible Spanish page did not.

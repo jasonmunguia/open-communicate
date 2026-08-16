@@ -354,6 +354,7 @@ struct CaptureFeature {
               // One prompt per pair per session: if he dismisses it we fall
               // back to Apple silently rather than nagging.
               var promptedPairs = Set<String>()
+              var loggedCapabilities = Set<String>()
               while !Task.isCancelled {
                 let snapshot = settings.wrappedValue
                 let target = snapshot.languages.target
@@ -364,26 +365,46 @@ struct CaptureFeature {
                 // the user is actually looking at in that window.
                 let onScreen = visibleChromiumWindows()
                 var scriptingWindows = [String: [BrowserWindowRef]]()
+                var browserCaps = [String: BrowserCapabilities]()
                 for bundleID in Set(onScreen.map(\.bundleID)) where !unavailable.contains(bundleID) {
-                  scriptingWindows[bundleID] = await browserBridge.listWindows(bundleID)
+                  let (refs, caps) = await browserBridge.listWindows(bundleID)
+                  scriptingWindows[bundleID] = refs
+                  browserCaps[bundleID] = caps
+                  // Once per browser per session: what its dictionary actually
+                  // supports and how windows will therefore be matched. Makes
+                  // the next unknown browser diagnosable from the log alone.
+                  if !loggedCapabilities.contains(bundleID) {
+                    loggedCapabilities.insert(bundleID)
+                    Log.capture.notice(
+                      "Browser capabilities \(bundleID, privacy: .public): \(caps.summary, privacy: .public) -> window match via \(caps.matchStrategy, privacy: .public)"
+                    )
+                  }
                 }
 
+                var ordinalByBundle = [String: Int]()
                 for screenWindow in onScreen where !unavailable.contains(screenWindow.bundleID) {
                   // Correlate the on-screen window with the browser's own
                   // window list by frame. Arc can expose fewer windows to
                   // AppleScript than exist visually; an unreachable window is
                   // NOT claimed, so the overlay covers it instead.
                   let refs = scriptingWindows[screenWindow.bundleID] ?? []
-                  let onScreenFrame: CGRect = screenWindow.frame
-                  guard let ref = refs.first(where: { candidate in
-                    matchesWindowFrame(candidate, onScreenFrame)
-                  }) else {
+                  let caps = browserCaps[screenWindow.bundleID] ?? BrowserCapabilities()
+                  let ordinal = ordinalByBundle[screenWindow.bundleID] ?? 0
+                  ordinalByBundle[screenWindow.bundleID] = ordinal + 1
+                  guard let match = matchWindow(
+                    refs: refs,
+                    onScreenFrame: screenWindow.frame,
+                    onScreenName: screenWindow.name,
+                    ordinal: ordinal,
+                    capabilities: caps
+                  ) else {
                     await DOMOwnership.shared.release(windowID: screenWindow.windowID)
                     Log.capture.notice(
                       "DOM mode: \(screenWindow.bundleID, privacy: .public) window \(screenWindow.windowID, privacy: .public) not reachable via scripting (\(refs.count, privacy: .public) exposed) — overlay will cover it"
                     )
                     continue
                   }
+                  let ref = match.ref
                   let bundleID = screenWindow.bundleID
                   let windowIndex = ref.index
                   let tabKey = "\(bundleID)#\(windowIndex)"
@@ -400,7 +421,7 @@ struct CaptureFeature {
                     windowID: screenWindow.windowID, bundleID: bundleID, windowIndex: windowIndex
                   )
                   Log.capture.notice(
-                    "DOM pass \(tabKey, privacy: .public) window \(screenWindow.windowID, privacy: .public): \(page.nodes.count, privacy: .public) new nodes"
+                    "DOM pass \(tabKey, privacy: .public) window \(screenWindow.windowID, privacy: .public) [\(match.strategy, privacy: .public)]: \(page.nodes.count, privacy: .public) new nodes"
                   )
                   guard !page.nodes.isEmpty else { continue }
 
@@ -1552,28 +1573,70 @@ struct CaptureFeature {
     language.localeLanguage.languageCode?.identifier ?? String(language.code.prefix(2))
   }
 
-  /// Whether a scripting window and an on-screen window are the same window.
-  /// Frames come from two different subsystems, so a few points of slack.
-  private func matchesWindowFrame(_ candidate: BrowserWindowRef, _ frame: CGRect) -> Bool {
-    guard candidate.reachable else { return false }
-    let dx: CGFloat = abs(candidate.frame.minX - frame.minX)
-    let dy: CGFloat = abs(candidate.frame.minY - frame.minY)
-    let dw: CGFloat = abs(candidate.frame.width - frame.width)
-    return dx <= 6 && dy <= 6 && dw <= 6
+  /// Match an on-screen window to the browser's own window list.
+  ///
+  /// Chromium lineage does NOT mean Chrome's scripting dictionary: Arc omits
+  /// `bounds` entirely, so a frame-only match can never succeed there and DOM
+  /// mode would silently never run on it. The chain degrades instead:
+  /// bounds where supported (Chrome/Brave/Edge), else window TITLE against
+  /// CGWindowList's kCGWindowName (verified exact on Arc), else list order.
+  private func matchWindow(
+    refs: [BrowserWindowRef],
+    onScreenFrame: CGRect,
+    onScreenName: String,
+    ordinal: Int,
+    capabilities: BrowserCapabilities
+  ) -> (ref: BrowserWindowRef, strategy: String)? {
+    // Hidden windows never consume the translation pipe, whatever the
+    // correlation strategy says.
+    let usable = refs.filter { candidate in
+      guard candidate.reachable else { return false }
+      if candidate.minimized == true { return false }
+      if candidate.visible == false { return false }
+      return true
+    }
+    guard !usable.isEmpty else { return nil }
+
+    if capabilities.bounds {
+      let hit = usable.first { candidate in
+        guard let frame = candidate.frame else { return false }
+        let dx: CGFloat = abs(frame.minX - onScreenFrame.minX)
+        let dy: CGFloat = abs(frame.minY - onScreenFrame.minY)
+        let dw: CGFloat = abs(frame.width - onScreenFrame.width)
+        return dx <= 6 && dy <= 6 && dw <= 6
+      }
+      if let hit { return (hit, "bounds") }
+    }
+
+    if capabilities.title, !onScreenName.isEmpty {
+      let titleHits = usable.filter { $0.title == onScreenName }
+      if titleHits.count == 1, let hit = titleHits.first { return (hit, "title") }
+      if titleHits.count > 1, let hit = titleHits.first {
+        // Duplicate titles (two windows on the same page): ambiguous, so say
+        // so rather than pretending the match is sound.
+        Log.capture.notice(
+          "Window match ambiguous: \(titleHits.count, privacy: .public) windows titled the same — using the first"
+        )
+        return (hit, "title-ambiguous")
+      }
+    }
+
+    if ordinal < usable.count { return (usable[ordinal], "order") }
+    return nil
   }
 
   /// Visible Chromium windows right now: bundle id, window number, and frame
   /// in CG space. DOM mode works per WINDOW — a browser window that is
   /// minimised, on another Space, or simply not on screen must not consume
   /// the translation pipe, which is a global ~130 chars/s resource.
-  private func visibleChromiumWindows() -> [(bundleID: String, windowID: CGWindowID, frame: CGRect)] {
+  private func visibleChromiumWindows() -> [(bundleID: String, windowID: CGWindowID, frame: CGRect, name: String)] {
     guard
       let windows = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements],
         kCGNullWindowID
       ) as? [[String: Any]]
     else { return [] }
-    var result = [(bundleID: String, windowID: CGWindowID, frame: CGRect)]()
+    var result = [(bundleID: String, windowID: CGWindowID, frame: CGRect, name: String)]()
     for window in windows {
       guard
         let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
@@ -1587,7 +1650,12 @@ struct CaptureFeature {
         width: bounds["Width"] ?? 0, height: bounds["Height"] ?? 0
       )
       guard frame.width >= 200, frame.height >= 150 else { continue }
-      result.append((bundleID, window[kCGWindowNumber as String] as? CGWindowID ?? 0, frame))
+      result.append((
+        bundleID,
+        window[kCGWindowNumber as String] as? CGWindowID ?? 0,
+        frame,
+        window[kCGWindowName as String] as? String ?? ""
+      ))
     }
     return result
   }
