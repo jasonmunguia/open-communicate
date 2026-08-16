@@ -360,7 +360,16 @@ struct CaptureFeature {
                   }
                   previousTiles = tiles
                 }
-                try await clock.sleep(for: .milliseconds(50))
+                // MEASURED, not assumed: one SCScreenshotManager grab costs
+                // ~34ms even at 320x200 (a full-res grab is ~28ms — the cost
+                // is per call, not per pixel), and the shared inventory saves
+                // a further ~12ms per frame. A 50ms period therefore asked for
+                // ~70% duty cycle on the capture subsystem and starved the
+                // production loop — that is the v8 slowdown. 125ms keeps
+                // deletion well ahead of production (which ticks at 200ms+)
+                // at ~27% duty. Going genuinely high-frequency requires a
+                // single SCStream feeding both loops; see the report.
+                try await clock.sleep(for: .milliseconds(125))
               }
             }
             .cancellable(id: CancelID.invalidation, cancelInFlight: true),
