@@ -68,6 +68,23 @@
     return node && node.__scId !== undefined && S.map.has(node.__scId);
   }
 
+  // SPA RESILIENCE. Frameworks like React replace DOM nodes wholesale on
+  // re-render, so entries in our map go stale: the node is detached, our
+  // translation went with it, and the map would grow without bound across a
+  // long session. Sweep detached entries before each walk — that both frees
+  // them and makes their text eligible for re-collection in its new node, so
+  // a re-rendered region recovers on the next dirty pass instead of silently
+  // reverting to source text forever.
+  function sweepDetached() {
+    var dead = [];
+    S.map.forEach(function (entry, id) {
+      var node = entry.node;
+      if (!node || !node.isConnected) { dead.push(id); }
+    });
+    for (var i = 0; i < dead.length; i++) { S.map.delete(dead[i]); }
+    return dead.length;
+  }
+
   function collectFrom(doc, out, limit, seenDocs) {
     if (!doc || out.length >= limit) return;
     var walker;
@@ -138,9 +155,12 @@
   if (cmd === 'collect') {
     var limit = __LIMIT__;
     var out = [];
+    var swept = sweepDetached();
     collectFrom(document, out, limit, [document]);
     S.dirty = false;
-    return JSON.stringify({ ok: true, nodes: out, pending: S.map.size, url: location.href });
+    return JSON.stringify({
+      ok: true, nodes: out, pending: S.map.size, swept: swept, url: location.href
+    });
   }
 
   if (cmd === 'apply') {
