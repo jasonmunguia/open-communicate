@@ -459,6 +459,44 @@ enum LineStyleSampler {
         px[offset + 3] = 255
       }
     }
+    // 5) VERIFY. Two failure modes have to be impossible, not unlikely:
+    // a patch that still shows the original (Jason must never read a
+    // translation stacked on legible source text), and a patch that painted
+    // something other than the background (the black rectangles). Both are
+    // checked against the pixels themselves before the patch is allowed out.
+    var residualInk = 0
+    var borderMismatch = 0
+    var borderSamples = 0
+    for y in ey0 ..< ey1 {
+      for x in ex0 ..< ex1 {
+        let offset = (y * w + x) * 4
+        let t = ((y / tile) * tw + x / tile) * 3
+        let dr = Double(px[offset]) / 255 - tileMedian[t] / 255
+        let dg = Double(px[offset + 1]) / 255 - tileMedian[t + 1] / 255
+        let db = Double(px[offset + 2]) / 255 - tileMedian[t + 2] / 255
+        if dr * dr + dg * dg + db * db > inkThreshold { residualInk += 1 }
+      }
+    }
+    // The patch border lies outside the ink extent, so it must still be the
+    // untouched capture. If it drifted, the fill ran wild and the patch is a
+    // coloured rectangle rather than a reconstruction.
+    for x in stride(from: 0, to: w, by: 3) {
+      for y in [0, h - 1] {
+        let offset = (y * w + x) * 4
+        let t = ((y / tile) * tw + x / tile) * 3
+        let dr = abs(Double(px[offset]) - tileMedian[t])
+        let dg = abs(Double(px[offset + 1]) - tileMedian[t + 1])
+        let db = abs(Double(px[offset + 2]) - tileMedian[t + 2])
+        borderSamples += 1
+        if dr + dg + db > 210 { borderMismatch += 1 }
+      }
+    }
+    let zoneArea = max(1, (ex1 - ex0) * (ey1 - ey0))
+    let residualFraction = Double(residualInk) / Double(zoneArea)
+    let borderFraction = borderSamples > 0 ? Double(borderMismatch) / Double(borderSamples) : 0
+    // Residual ink above a few percent means glyphs survived the erase.
+    guard residualFraction < 0.02, borderFraction < 0.25 else { return nil }
+
     return context.makeImage()?.pngData
   }
 

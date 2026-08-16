@@ -29,6 +29,18 @@ struct TranslationOverlayLayer: View {
   /// same list, same frame, same lifetime.
   private var renderable: [OverlayLine] {
     lines.filter { line in
+      // DEFENSIVE INVARIANT, enforced at the last possible moment regardless
+      // of who queued the line. A line that carries an erase patch may only
+      // draw if it has a real TRANSLATION in this same frame: no translation
+      // means the patch would either sit empty (a filled rectangle — the
+      // black boxes) or be covered by the untranslated original redrawn on
+      // top of itself (both layers visible). Either way, drawing nothing is
+      // correct. Lines with no patch (the region-capture result window) keep
+      // showing source text while their translation is in flight.
+      if line.style != nil {
+        guard let translated = line.translated else { return false }
+        return !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      }
       let text = line.translated ?? line.sourceText
       return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
