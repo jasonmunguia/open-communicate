@@ -20,6 +20,18 @@ struct AXReadResult: Sendable {
   /// Text elements outside the region (the rest of the scroll content the
   /// tree exposes) — fuel for below-the-fold cache warming.
   var offscreenTexts: [String]
+  /// Strings accepted as real on-screen text.
+  var acceptedCount = 0
+  /// Strings rejected as composed screen-reader announcements. A high share
+  /// means this app's tree describes rather than displays — send it to OCR.
+  var announcementCount = 0
+
+  /// True when announcements dominate the candidates (WhatsApp-class trees).
+  var isAnnouncementHeavy: Bool {
+    let total = acceptedCount + announcementCount
+    guard total >= 4 else { return false }
+    return Double(announcementCount) / Double(total) >= 0.34
+  }
 }
 
 // MARK: - AXTargetApp
@@ -207,6 +219,64 @@ private let axTextRoles: Set<String> = [
   "AXRadioButton", "AXComboBox",
 ]
 
+/// Roles that group other elements. Their AXDescription/AXLabel is usually a
+/// composed screen-reader ANNOUNCEMENT ("Message from Juan, …, 1:43 PM,
+/// Received in …"), not visible text, so they only contribute text when no
+/// descendant produced any.
+private let axContainerRoles: Set<String> = [
+  "AXRow", "AXCell", "AXGroup", "AXList", "AXTable", "AXOutline",
+  "AXScrollArea", "AXSplitGroup", "AXTabGroup", "AXToolbar", "AXWindow",
+]
+
+// MARK: - Announcement detection
+
+/// Screen-reader announcement strings are composed metadata, not what's drawn
+/// on screen — rendering them produces the WhatsApp failure (huge synthetic
+/// sentences over the chat list). Recognized by their metadata grammar.
+private func looksLikeAnnouncement(_ text: String) -> Bool {
+  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard trimmed.count > 24 else { return false }
+
+  // Explicit VoiceOver phrasings seen in Catalyst/UIKit apps.
+  let markers = [", Received in ", "Message from ", ", Delivered", ", Read receipt", ", Unread"]
+  if markers.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) { return true }
+
+  // Generic shape: several comma-separated clauses that include a clock time
+  // and/or a date — a composed summary rather than a drawn line of text.
+  let clauses = trimmed.components(separatedBy: ", ")
+  guard clauses.count >= 3 else { return false }
+  let hasClockTime = trimmed.range(
+    of: #"\b\d{1,2}:\d{2}\s?(AM|PM|am|pm)?\b"#,
+    options: .regularExpression
+  ) != nil
+  let hasDate = trimmed.range(
+    of: #"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s?\d{1,2}\b"#,
+    options: .regularExpression
+  ) != nil
+  return hasClockTime || hasDate
+}
+
+// MARK: - Walk
+
+private struct WalkContext {
+  var visible = [OCRResult.Line]()
+  var offscreen = [String]()
+  var seen = Set<String>()
+  var visibleChars = 0
+  var visited = 0
+  var accepted = 0
+  var rejectedAnnouncements = 0
+  var deadline = Date()
+  var region = CGRect.zero
+  /// Prune subtrees entirely outside this (region expanded for below-fold
+  /// reads) — a huge chat backlog costs nothing when it can't be seen.
+  var readZone = CGRect.zero
+
+  var budgetExhausted: Bool {
+    visited > 8000 || visible.count >= 400 || Date() > deadline
+  }
+}
+
 private func readTree(pid: pid_t, bundleID: String, region: CGRect) -> AXReadResult? {
   let app = AXUIElementCreateApplication(pid)
   // Chromium/Electron materialize their AX tree only for assistive clients;
@@ -214,68 +284,19 @@ private func readTree(pid: pid_t, bundleID: String, region: CGRect) -> AXReadRes
   // no-op (attribute unsupported) everywhere else.
   AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-  var visible = [OCRResult.Line]()
-  var offscreen = [String]()
-  var seen = Set<String>()
-  var visibleChars = 0
-  var visited = 0
-  let deadline = Date().addingTimeInterval(1.5)
-  var stack: [(AXUIElement, Int)] = [(app, 0)]
+  var context = WalkContext()
+  context.region = region
+  // 0.35s ceiling: in AX mode the tick runs every 0.2s, so a long walk is
+  // itself the lag. Truncating costs a few lines, not correctness.
+  context.deadline = Date().addingTimeInterval(0.35)
+  context.readZone = region.insetBy(dx: -region.width * 0.5, dy: -region.height * 0.75)
 
-  while let (element, depth) = stack.popLast() {
-    visited += 1
-    if visited > 20000 || visible.count >= 400 || Date() > deadline { break }
+  _ = visit(app, depth: 0, context: &context)
 
-    let role = axString(element, "AXRole") ?? ""
-
-    if axTextRoles.contains(role) {
-      let text = (axValue(element, "AXValue") as? String)
-        ?? axString(element, "AXTitle")
-        ?? axString(element, "AXDescription")
-      if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        if let frame = axRect(element), frame.width > 1, frame.height > 1 {
-          let intersection = frame.intersection(region)
-          let coverage = intersection.isNull
-            ? 0
-            : (intersection.width * intersection.height) / (frame.width * frame.height)
-          if coverage >= 0.5 {
-            // Dedupe nested duplicates (a cell and its inner static text often
-            // both report the same string at the same place).
-            let key = "\(text)|\(Int(frame.minX))|\(Int(frame.minY))"
-            if !seen.contains(key) {
-              seen.insert(key)
-              let box = CGRect(
-                x: (frame.minX - region.minX) / region.width,
-                y: (frame.minY - region.minY) / region.height,
-                width: frame.width / region.width,
-                height: frame.height / region.height
-              )
-              visible.append(OCRResult.Line(
-                boundingBoxNormalized: clamp01(box),
-                text: text,
-                rowCount: estimatedRows(chars: text.count, box: frame)
-              ))
-              visibleChars += text.count
-            }
-          } else if offscreen.count < 250, text.count >= 3, !seen.contains(text) {
-            seen.insert(text)
-            offscreen.append(text)
-          }
-        }
-      }
-    }
-
-    if depth < 90 {
-      for child in axChildren(element).reversed() {
-        stack.append((child, depth + 1))
-      }
-    }
-  }
-
-  guard !visible.isEmpty || !offscreen.isEmpty else { return nil }
+  guard !context.visible.isEmpty || !context.offscreen.isEmpty else { return nil }
   // Tree order roughly follows the document; sorting by position makes line
   // identity stable across ticks (the renderer reuses lines by text).
-  visible.sort {
+  context.visible.sort {
     let a = $0.boundingBoxNormalized
     let b = $1.boundingBoxNormalized
     return abs(a.minY - b.minY) < 0.004 ? a.minX < b.minX : a.minY < b.minY
@@ -283,10 +304,100 @@ private func readTree(pid: pid_t, bundleID: String, region: CGRect) -> AXReadRes
   return AXReadResult(
     pid: pid,
     bundleID: bundleID,
-    lines: visible,
-    visibleChars: visibleChars,
-    offscreenTexts: offscreen
+    lines: context.visible,
+    visibleChars: context.visibleChars,
+    offscreenTexts: context.offscreen,
+    acceptedCount: context.accepted,
+    announcementCount: context.rejectedAnnouncements
   )
+}
+
+/// Depth-first, leaf-preferring: an element contributes its own text ONLY if
+/// no descendant contributed any. Returns whether this subtree yielded text.
+private func visit(_ element: AXUIElement, depth: Int, context: inout WalkContext) -> Bool {
+  if context.budgetExhausted { return false }
+  context.visited += 1
+
+  let frame = axRect(element)
+  // Prune whole subtrees that can't be seen (AX frames of ancestors enclose
+  // their children, so this is safe and is the big win on chat backlogs).
+  if let frame, frame.width > 1, frame.height > 1, !frame.intersects(context.readZone) {
+    return false
+  }
+
+  var descendantYielded = false
+  if depth < 90 {
+    for child in axChildren(element) {
+      let yielded = visit(child, depth: depth + 1, context: &context)
+      descendantYielded = descendantYielded || yielded
+      if context.budgetExhausted { break }
+    }
+  }
+
+  let role = axString(element, "AXRole") ?? ""
+  guard axTextRoles.contains(role) || axContainerRoles.contains(role) else {
+    return descendantYielded
+  }
+
+  // A container whose descendants already produced the real text must never
+  // add its own composed label on top of them.
+  if descendantYielded, axContainerRoles.contains(role) { return true }
+  if descendantYielded, !axTextRoles.contains(role) { return true }
+
+  // Prefer AXValue (what a leaf actually displays); titles and descriptions
+  // are fallbacks and are where announcements live.
+  let value = axValue(element, "AXValue") as? String
+  let fallback = axString(element, "AXTitle") ?? axString(element, "AXDescription")
+  let isFallback = value == nil
+  guard
+    let text = value ?? fallback,
+    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  else { return descendantYielded }
+
+  // Composed announcements only ever arrive through the fallback attributes.
+  if isFallback, looksLikeAnnouncement(text) {
+    context.rejectedAnnouncements += 1
+    return descendantYielded
+  }
+  // A container with no text-bearing descendants can still be an aggregator
+  // (its label concatenates children that AX didn't expose individually).
+  if isFallback, axContainerRoles.contains(role), text.count > 60 {
+    context.rejectedAnnouncements += 1
+    return descendantYielded
+  }
+
+  guard let frame, frame.width > 1, frame.height > 1 else { return descendantYielded }
+  let intersection = frame.intersection(context.region)
+  let coverage = intersection.isNull
+    ? 0
+    : (intersection.width * intersection.height) / (frame.width * frame.height)
+  if coverage >= 0.5 {
+    // Dedupe nested duplicates (a cell and its inner static text often both
+    // report the same string at the same place).
+    let key = "\(text)|\(Int(frame.minX))|\(Int(frame.minY))"
+    if context.seen.contains(key) { return true }
+    context.seen.insert(key)
+    let box = CGRect(
+      x: (frame.minX - context.region.minX) / context.region.width,
+      y: (frame.minY - context.region.minY) / context.region.height,
+      width: frame.width / context.region.width,
+      height: frame.height / context.region.height
+    )
+    context.visible.append(OCRResult.Line(
+      boundingBoxNormalized: clamp01(box),
+      text: text,
+      rowCount: estimatedRows(chars: text.count, box: frame)
+    ))
+    context.visibleChars += text.count
+    context.accepted += 1
+    return true
+  } else if context.offscreen.count < 250, text.count >= 3, !context.seen.contains(text) {
+    context.seen.insert(text)
+    context.offscreen.append(text)
+    context.accepted += 1
+    return true
+  }
+  return descendantYielded
 }
 
 /// AX exposes no font metrics here, so row count is estimated from the box's

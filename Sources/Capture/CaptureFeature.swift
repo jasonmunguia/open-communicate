@@ -800,9 +800,22 @@ struct CaptureFeature {
       nil
     }
     if knownVerdict == true, let axResult = await axReader.readLines(overlayFrame.rect) {
-      result = OCRResult(lines: axResult.lines)
-      usedAX = true
-      offscreen = axResult.offscreenTexts
+      if axResult.isAnnouncementHeavy {
+        // The tree describes rather than displays (composed screen-reader
+        // strings). Demote for the session and use pixels for this tick.
+        await AXVerdictMemory.shared.set(false, for: axResult.bundleID)
+        await axReader.releaseBridge(axResult.pid)
+        Log.capture.info(
+          "AX demoted to OCR for \(axResult.bundleID, privacy: .public): announcement-heavy tree (\(axResult.announcementCount, privacy: .public) rejected vs \(axResult.acceptedCount, privacy: .public) accepted)"
+        )
+        result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
+          try await ocr.recognizeText(image, settings.languages.source)
+        }
+      } else {
+        result = OCRResult(lines: axResult.lines)
+        usedAX = true
+        offscreen = axResult.offscreenTexts
+      }
     } else if knownVerdict != nil {
       // OCR verdict (or an AX-verdict read that failed this tick): recognize
       // pixels; for OCR-verdict apps the tree is never touched again.
@@ -823,7 +836,10 @@ struct CaptureFeature {
         // solid floor when OCR itself found little). AX text is exact where
         // OCR is lossy, so a modest ratio is enough evidence of coverage.
         let ocrChars = result.lines.reduce(0) { $0 + $1.text.count }
-        let useAX = axResult.visibleChars >= max(40, ocrChars * 3 / 5)
+        // An announcement-heavy tree loses outright, however much text it
+        // reports — those strings are composed metadata, not what's drawn.
+        let useAX = !axResult.isAnnouncementHeavy
+          && axResult.visibleChars >= max(40, ocrChars * 3 / 5)
         await AXVerdictMemory.shared.set(useAX, for: axResult.bundleID)
         if !useAX {
           // The tree isn't needed — release the Electron bridge immediately
