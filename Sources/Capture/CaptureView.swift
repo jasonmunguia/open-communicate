@@ -33,9 +33,17 @@ struct CaptureView: View {
           .foregroundStyle(.red)
           .frame(maxWidth: .infinity, alignment: .leading)
           .transition(.opacity)
+      } else if store.isPreparingRecognition {
+        // Relocated from the (now chromeless) overlay: while Vision loads its
+        // cold document model the overlay is empty, and this is the only place
+        // left that can say why.
+        PreparingRecognitionNote()
+          .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .transition(.opacity)
       }
     }
     .animation(.easeOut(duration: 0.15), value: store.lastError)
     .animation(.easeOut(duration: 0.15), value: store.translationUnavailable)
+    .animation(.easeOut(duration: 0.15), value: store.isPreparingRecognition)
   }
 }

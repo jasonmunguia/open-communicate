@@ -2,162 +2,26 @@ import SwiftUI
 
 // MARK: - OverlayView
 
+/// The chromeless overlay: nothing but the translated text fills. No border,
+/// no handles, no banners, no spinner — every control lives in the menu bar
+/// popover, and the window underneath is fully click-through, so nothing here
+/// may need (or take) a click. Status (translating, model missing, preparing
+/// recognition) is surfaced in the popover instead.
 struct OverlayView: View {
-
-  // MARK: Internal
-
   let lines: [OverlayLine]
-  let isTranslating: Bool
-  let isLive: Bool
-  /// Translation failed (usually a missing model) — shows the "open Settings"
-  /// hint banner along the bottom.
-  var translationUnavailable = false
-  /// Vision is still loading its document model (tens of seconds when cold).
-  var isPreparingRecognition = false
-  /// Window live mode: the overlay is a thin region frame; the translation
-  /// shows in a detached window.
+  /// Window live mode: the translation lives in the detached result window,
+  /// so the overlay itself renders nothing at all.
   var frameOnly = false
-  /// Whether the cursor is over the overlay — fades the move handle in/out.
-  var showMoveHandle = false
-  let onToggleLive: () -> Void
-  let onClose: () -> Void
 
   var body: some View {
-    bodyContent
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .overlay(
-        RoundedRectangle(cornerRadius: 22, style: .continuous)
-          .strokeBorder(
-            frameOnly ? AnyShapeStyle(.tint) : AnyShapeStyle(.white.opacity(0.35)),
-            lineWidth: frameOnly ? 2.5 : 1.5
-          )
-      )
-      .overlay(alignment: .topLeading) {
-        // Drag handle: the only way to move the overlay. The window-background
-        // drag is gated to this corner by the controller; the view itself takes
-        // no hits, so the drag falls through to the window.
-        MoveHandle()
-          .opacity(showMoveHandle ? 1 : 0)
-          .animation(.easeOut(duration: 0.15), value: showMoveHandle)
-          .padding(8)
-          .allowsHitTesting(false)
+    Group {
+      if frameOnly || lines.isEmpty {
+        Color.clear
+      } else {
+        TranslationOverlayLayer(lines: lines)
       }
-      .overlay(alignment: .topTrailing) {
-        HStack(spacing: 6) {
-          // A small spinner while the overlay is busy (capturing / OCR or
-          // translating); nothing otherwise.
-          if isTranslating {
-            ProgressView()
-              .controlSize(.small)
-          }
-          // LIVE toggle + close are chrome: like the move handle, they only
-          // appear while the cursor is over the overlay. Removed from layout
-          // (not just hidden) when away, so the spinner sits flush in the
-          // top-right corner on its own instead of leaving a gap for them.
-          if showMoveHandle {
-            HStack(spacing: 6) {
-              LiveHandle(isLive: isLive, action: onToggleLive)
-              CloseHandle(action: onClose)
-            }
-            .transition(.move(edge: .trailing).combined(with: .opacity))
-          }
-        }
-        .animation(.easeOut(duration: 0.18), value: showMoveHandle)
-        .padding(10)
-      }
-      .overlay(alignment: .bottom) {
-        if translationUnavailable, !frameOnly {
-          TranslationModelHint()
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .padding(8)
-            .transition(.opacity)
-        } else if isPreparingRecognition {
-          // Shown in Window mode too: there the overlay is just a frame, which
-          // makes an unexplained wait even harder to read.
-          PreparingRecognitionNote()
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .padding(8)
-            .transition(.opacity)
-        }
-      }
-      .animation(.easeOut(duration: 0.15), value: frameOnly)
-      .animation(.easeOut(duration: 0.15), value: translationUnavailable)
-      .animation(.easeOut(duration: 0.15), value: isPreparingRecognition)
-  }
-
-  // MARK: Private
-
-  @ViewBuilder
-  private var bodyContent: some View {
-    if frameOnly {
-      // Region marker only — the translation lives in the detached window.
-      Color.clear
-    } else if !lines.isEmpty {
-      TranslationOverlayLayer(lines: lines)
-    } else {
-      // Idle (live off / waiting): a transparent, pass-through frame.
-      Color.clear
     }
-  }
-}
-
-// MARK: - LiveHandle
-
-/// Always-present control that toggles Live. A static red dot marks Live on;
-/// everything goes monochrome when off. Deliberately unanimated — a pulsing
-/// red indicator over content Jason is reading pulled the eye every cycle.
-private struct LiveHandle: View {
-  let isLive: Bool
-  let action: () -> Void
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: 4) {
-        Circle()
-          .fill(isLive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
-          .frame(width: 7, height: 7)
-        Text("LIVE")
-          .font(.system(size: 10, weight: .bold, design: .rounded))
-          .foregroundStyle(isLive ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-      }
-      .padding(.horizontal, 7)
-      .padding(.vertical, 3)
-      .glassEffect(.regular, in: Capsule())
-    }
-    .buttonStyle(.plain)
-    .help(isLive ? "Live translation on — click to pause" : "Live translation off — click to resume")
-  }
-}
-
-// MARK: - MoveHandle
-
-/// Purely visual grab affordance shown at the top-left while the cursor is over
-/// the overlay. The actual move is the window-background drag the controller
-/// enables in this corner, so the handle takes no hits itself.
-private struct MoveHandle: View {
-  var body: some View {
-    Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-      .font(.system(size: 9, weight: .bold))
-      .foregroundStyle(.secondary)
-      .frame(width: 24, height: 18)
-      .glassEffect(.regular, in: Capsule())
-  }
-}
-
-// MARK: - CloseHandle
-
-private struct CloseHandle: View {
-  let action: () -> Void
-
-  var body: some View {
-    Button(action: action) {
-      Image(systemName: "xmark")
-        .font(.system(size: 9, weight: .bold))
-        .foregroundStyle(.secondary)
-        .frame(width: 18, height: 18)
-        .glassEffect(.regular, in: Circle())
-    }
-    .buttonStyle(.plain)
-    .help("Close overlay")
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .allowsHitTesting(false)
   }
 }

@@ -183,6 +183,21 @@ struct MenuBarContent: View {
         .controlSize(.small)
         .disabled(!store.capture.overlayActive)
         .padding(.vertical, 8)
+
+        Divider().padding(.leading, 28)
+
+        // Relocated from the overlay's hidden ⌘C affordance — the chromeless
+        // overlay takes no keyboard or mouse input at all.
+        Button {
+          store.send(.capture(.copyTranslationRequested))
+        } label: {
+          Label("Copy translation", systemImage: "doc.on.doc")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(!store.capture.overlayActive)
+        .padding(.vertical, 8)
       }
       .padding(.horizontal, 12)
       .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
