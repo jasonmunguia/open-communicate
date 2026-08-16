@@ -13,6 +13,9 @@ struct SettingsFeature {
     var sourceLanguages = [Language]()
     var targetLanguages = [Language]()
     var launchAtLogin = false
+    /// Source-language code → model status against the CURRENT target, for the
+    /// installed-models readout. Recomputed whenever the target changes.
+    var modelStatuses = [String: TranslationModelStatus]()
 
     @Shared(.settings) var settings
   }
@@ -22,6 +25,7 @@ struct SettingsFeature {
     case launchAtLoginLoaded(Bool)
     case launchAtLoginChanged(Bool)
     case languagesLoaded(source: [Language], target: [Language])
+    case modelStatusesLoaded([String: TranslationModelStatus])
   }
 
   @Dependency(\.languageCatalog) var languageCatalog
@@ -40,6 +44,18 @@ struct SettingsFeature {
             async let source = languageCatalog.supported(intersectedWithOCR: true)
             async let target = languageCatalog.supported(intersectedWithOCR: false)
             await send(.languagesLoaded(source: [.auto] + source, target: target))
+          },
+          .run { [languageCatalog, settings = state.$settings] send in
+            // Recompute the installed-models readout whenever the target
+            // changes (including hand edits to config.toml).
+            for await target in Observations({ settings.wrappedValue.languages.target }) {
+              let sources = await languageCatalog.supported(intersectedWithOCR: true)
+              var statuses = [String: TranslationModelStatus]()
+              for source in sources {
+                statuses[source.code] = await languageCatalog.pairStatus(source, target)
+              }
+              await send(.modelStatusesLoaded(statuses))
+            }
           }
         )
 
@@ -54,6 +70,10 @@ struct SettingsFeature {
       case .languagesLoaded(let source, let target):
         state.sourceLanguages = source
         state.targetLanguages = target
+        return .none
+
+      case .modelStatusesLoaded(let statuses):
+        state.modelStatuses = statuses
         return .none
       }
     }

@@ -133,12 +133,45 @@ private struct LanguagesSection: View {
         .font(.caption)
         .foregroundStyle(.secondary)
     }
+
+    Section {
+      ForEach(store.sourceLanguages.filter { !$0.isAuto }) { language in
+        LabeledContent(language.displayName) {
+          statusLabel(for: store.modelStatuses[language.code])
+        }
+      }
+      Button("Open Translation Settings", action: openLanguageSettings)
+        .controlSize(.small)
+    } header: {
+      Text("On-Device Models")
+    } footer: {
+      Text("Whether each source language can translate to \(settings.languages.target.displayName) right now. Models are downloaded in System Settings.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
   }
 
   // MARK: Private
 
   @Shared(.settings) private var settings
 
+  @ViewBuilder
+  private func statusLabel(for status: TranslationModelStatus?) -> some View {
+    switch status {
+    case .installed:
+      Label("Installed", systemImage: "checkmark.circle.fill")
+        .foregroundStyle(.green)
+    case .downloadable:
+      Label("Not downloaded", systemImage: "arrow.down.circle")
+        .foregroundStyle(.orange)
+    case .unsupported:
+      Label("Pair unsupported", systemImage: "xmark.circle")
+        .foregroundStyle(.secondary)
+    case nil:
+      Text("\u{2014}")
+        .foregroundStyle(.tertiary)
+    }
+  }
 }
 
 // MARK: - LiveCaptureSection

@@ -64,6 +64,12 @@ struct CaptureFeature {
     /// to snap to the new frame even when it's already on screen.
     var overlayPlacementID = 0
     var translationCache = [TranslationCacheKey: String]()
+    /// Target-language codes the engine has successfully translated INTO this
+    /// session. Evidence gate for the model banner: once anything reached a
+    /// target, that target's model is proven installed, so a failing batch is
+    /// a per-line source-model gap — skip it silently (the line keeps its
+    /// source text) instead of bannering the whole overlay.
+    var successfulTargets = Set<String>()
 
     @Shared(.overlayFrame) var overlayFrame
     @Shared(.settings) var settings
@@ -84,7 +90,7 @@ struct CaptureFeature {
     case toggleLiveRequested
     case toggleLiveOverlayRequested
     case translationCompleted
-    case translationFailed(String)
+    case translationFailed(message: String, target: String)
     case translationResponse(lineID: UUID, key: TranslationCacheKey, translated: String)
   }
 
@@ -297,7 +303,13 @@ struct CaptureFeature {
         state.isTranslating = false
         return .none
 
-      case .translationFailed(let message):
+      case .translationFailed(let message, let target):
+        // Evidence gate: once anything has translated INTO this target, its
+        // model is proven installed — a failing batch is then a missing model
+        // for one auto-detected SOURCE language on a mixed screen. Skip those
+        // silently (the lines keep their source text). Banner only when the
+        // user-selected target has produced nothing at all.
+        guard !state.successfulTargets.contains(target) else { return .none }
         state.lastError = message
         state.translationUnavailable = true
         return .none
@@ -306,6 +318,7 @@ struct CaptureFeature {
         state.translationCache[key] = translated
         // A real translation arrived — the model is installed after all.
         state.translationUnavailable = false
+        state.successfulTargets.insert(key.target)
         if let index = state.overlayLines.firstIndex(where: { $0.id == lineID }) {
           state.overlayLines[index].translated = translated
         }
@@ -367,6 +380,11 @@ struct CaptureFeature {
         text: line.text
       )
       let cached = sameLanguage ? line.text : cache[key]
+      // A cache hit is engine evidence too — those entries only exist because
+      // a translation into this target once succeeded.
+      if cached != nil, !sameLanguage {
+        state.successfulTargets.insert(targetLanguage.code)
+      }
 
       // Freshly sampled every tick — the pixels behind a line can change
       // (window moved, theme switched) even when its text didn't.
@@ -441,6 +459,7 @@ struct CaptureFeature {
     }
 
     let batches = Array(groups.values)
+    let targetCode = targetLanguage.code
     let translate = Effect<Action>.run { send in
       // One session per source language; chips update as results stream back.
       // translationCompleted clears the spinner once every batch finishes.
@@ -454,7 +473,7 @@ struct CaptureFeature {
                 }
               }
             } catch {
-              await send(.translationFailed(error.localizedDescription))
+              await send(.translationFailed(message: error.localizedDescription, target: targetCode))
             }
           }
         }

@@ -167,11 +167,23 @@ struct RegionCaptureFeature {
       case .translated(let id, let text):
         if let index = state.overlayLines.firstIndex(where: { $0.id == id }) {
           state.overlayLines[index].translated = text
+          // A result that differs from its source text is engine evidence —
+          // clear a banner a concurrent batch's failure may have raised.
+          if state.overlayLines[index].sourceText != text {
+            state.translationUnavailable = false
+          }
         }
         state.isTranslating = state.overlayLines.contains { $0.translated == nil }
         return .none
 
       case .translationUnavailable:
+        // Silent when some line actually translated: the failure is then a
+        // per-line source-model gap on a mixed-language capture, not the
+        // user-selected target model missing.
+        let hasEngineEvidence = state.overlayLines.contains { line in
+          line.translated.map { $0 != line.sourceText } ?? false
+        }
+        guard !hasEngineEvidence else { return .none }
         state.translationUnavailable = true
         return .none
 

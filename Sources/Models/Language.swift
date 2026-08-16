@@ -26,6 +26,30 @@ struct Language: Codable, Equatable, Hashable, Identifiable, Sendable {
   }
 }
 
+// MARK: - TranslationModelStatus
+
+/// Whether the on-device models for a (source → target) pair are usable now.
+enum TranslationModelStatus: Equatable, Sendable {
+  /// Both models installed — the pair translates right now.
+  case installed
+  /// The pair is supported but a model needs downloading in System Settings.
+  case downloadable
+  /// Apple Translation cannot translate this pair at all.
+  case unsupported
+}
+
+extension Language {
+  /// On-device model status for translating `source` into `target`.
+  static func pairStatus(source: Language, target: Language) async -> TranslationModelStatus {
+    switch await LanguageAvailability().status(from: source.localeLanguage, to: target.localeLanguage) {
+    case .installed: .installed
+    case .supported: .downloadable
+    case .unsupported: .unsupported
+    @unknown default: .unsupported
+    }
+  }
+}
+
 extension Language {
   /// Reserved code for the auto-detect source sentinel.
   static let autoCode = "auto"
