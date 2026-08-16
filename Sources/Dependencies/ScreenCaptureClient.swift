@@ -37,6 +37,46 @@ struct ScreenCaptureClient {
   ) async throws -> CGImage
 }
 
+// MARK: - SharedCaptureContent
+
+/// Caches the expensive part of every capture.
+///
+/// `SCShareableContent.excludingDesktopWindows` is an IPC round trip costing
+/// tens of milliseconds, and it was being called on EVERY frame of BOTH the
+/// production loop and the 20Hz invalidation loop — which is where v8's
+/// slowdown came from, not from the pixels. The window inventory changes on
+/// human timescales, so it is cached briefly and shared by both callers.
+private actor SharedCaptureContent {
+  static let shared = SharedCaptureContent()
+
+  private var cached: SCShareableContent?
+  private var fetchedAt: Date = .distantPast
+  private var inFlight: Task<SCShareableContent, any Error>?
+
+  /// Long enough to spare ~20 IPC round trips a second, short enough that a
+  /// newly opened window joins the picture without a perceptible wait.
+  private let ttl: TimeInterval = 0.75
+
+  func content() async throws -> SCShareableContent {
+    if let cached, Date().timeIntervalSince(fetchedAt) < ttl {
+      return cached
+    }
+    // Collapse concurrent misses (both loops tick together) into one fetch.
+    if let inFlight {
+      return try await inFlight.value
+    }
+    let task = Task {
+      try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    }
+    inFlight = task
+    defer { inFlight = nil }
+    let fresh = try await task.value
+    cached = fresh
+    fetchedAt = Date()
+    return fresh
+  }
+}
+
 // MARK: - ScreenCaptureError
 
 enum ScreenCaptureError: Error, LocalizedError, Equatable {
@@ -65,10 +105,7 @@ extension ScreenCaptureClient: DependencyKey {
   static let liveValue = ScreenCaptureClient(
     captureImage: { overlayFrame, excludingWindowIDs, displayID, excludingBundleIdentifier in
       try await ScreenRecordingPermissionTracker.shared.requestIfNeeded()
-      let content = try await SCShareableContent.excludingDesktopWindows(
-        false,
-        onScreenWindowsOnly: true
-      )
+      let content = try await SharedCaptureContent.shared.content()
 
       let display = content.displays.first { display in
         if let displayID { return display.displayID == displayID }
@@ -119,10 +156,7 @@ extension ScreenCaptureClient: DependencyKey {
     },
     captureWindow: { windowID in
       try await ScreenRecordingPermissionTracker.shared.requestIfNeeded()
-      let content = try await SCShareableContent.excludingDesktopWindows(
-        false,
-        onScreenWindowsOnly: true
-      )
+      let content = try await SharedCaptureContent.shared.content()
       guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
         throw ScreenCaptureError.windowUnavailable
       }
@@ -147,7 +181,7 @@ extension ScreenCaptureClient: DependencyKey {
     },
     captureThumbnail: { overlayFrame, excludingWindowIDs, displayID, excludingBundleIdentifier, width, height in
       try await ScreenRecordingPermissionTracker.shared.requestIfNeeded()
-      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+      let content = try await SharedCaptureContent.shared.content()
       let display = content.displays.first { display in
         if let displayID { return display.displayID == displayID }
         return display.displayID == CGMainDisplayID()

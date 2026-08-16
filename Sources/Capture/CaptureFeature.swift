@@ -317,16 +317,23 @@ struct CaptureFeature {
             .run { [clock, screenCapture, overlayFrame = state.$overlayFrame] send in
               var previousTiles: [Int]?
               var previousLayout: Int?
+              var tick = 0
               while !Task.isCancelled {
                 let frame = overlayFrame.wrappedValue
                 // Window layout changes (move, resize, close, hide, space
                 // switch) invalidate everything at once — cheap to detect and
                 // the case where stale lines are most obviously wrong.
-                let layout = windowLayoutFingerprint()
-                if let previousLayout, layout != previousLayout {
-                  await send(.invalidateAll)
+                // CGWindowList is cheap next to SCShareableContent but not
+                // free; layout changes are a human-timescale event, so poll
+                // them at 4Hz inside the 20Hz loop.
+                tick &+= 1
+                if tick % 5 == 0 {
+                  let layout = windowLayoutFingerprint()
+                  if let previousLayout, layout != previousLayout {
+                    await send(.invalidateAll)
+                  }
+                  previousLayout = layout
                 }
-                previousLayout = layout
 
                 if
                   let thumbnail = try? await screenCapture.captureThumbnail(
@@ -869,6 +876,7 @@ struct CaptureFeature {
     previousFrameHash: Int?,
     styleMemo: [StyleMemoKey: OverlayLineStyle?]
   ) async throws -> TickOutcome {
+    let tickStart = CFAbsoluteTimeGetCurrent()
     // The live overlay is always placed over a region while running, so capture
     // that region (excluding our own windows via the bundle id below).
     //
@@ -901,6 +909,8 @@ struct CaptureFeature {
     // flip into screen-reader mode when an assistive client reads their tree,
     // so the app under the overlay must never be touched once OCR won.
     let framePixelSize = CGSize(width: image.width, height: image.height)
+    let captureMs = (CFAbsoluteTimeGetCurrent() - tickStart) * 1000
+    let textStart = CFAbsoluteTimeGetCurrent()
 
     // PER-WINDOW SOURCING. The whole screen is not one app: each visible
     // window is sourced from the app that owns it (AX where that app's
@@ -1038,6 +1048,9 @@ struct CaptureFeature {
     }
     let result = OCRResult(lines: lines)
 
+    let textMs = (CFAbsoluteTimeGetCurrent() - textStart) * 1000
+    let sampleStart = CFAbsoluteTimeGetCurrent()
+
     // Native-look colors: re-sample only lines whose text or frame changed;
     // everything else reuses the memoized style from previous ticks.
     var newMemo = [StyleMemoKey: OverlayLineStyle?]()
@@ -1054,6 +1067,11 @@ struct CaptureFeature {
       newMemo[key] = style
       styles.append(style)
     }
+
+    let sampleMs = (CFAbsoluteTimeGetCurrent() - sampleStart) * 1000
+    Log.capture.info(
+      "Tick \(usedAX ? "AX" : "OCR", privacy: .public): capture \(String(format: "%.0f", captureMs), privacy: .public)ms + text \(String(format: "%.0f", textMs), privacy: .public)ms + sample \(String(format: "%.0f", sampleMs), privacy: .public)ms = \(String(format: "%.0f", captureMs + textMs + sampleMs), privacy: .public)ms for \(result.lines.count, privacy: .public) lines"
+    )
 
     // What fraction of lines could be cleanly erased? Lines without a style
     // render nothing at all now (no blur), so this is the honest quality
