@@ -11,6 +11,7 @@ import Foundation
 /// difference. AX gives exact strings and geometry with no recognition cost;
 /// it gives nothing about appearance (fonts/colors stay pixel-sampled).
 struct AXReadResult: Sendable {
+  var pid: pid_t
   var bundleID: String
   /// Visible text lines, boxes normalized (top-left origin) to the region —
   /// the same space OCR results use for the captured frame.
@@ -21,15 +22,34 @@ struct AXReadResult: Sendable {
   var offscreenTexts: [String]
 }
 
+// MARK: - AXTargetApp
+
+/// The app owning the topmost window under the overlay region — resolved via
+/// the window list ONLY, zero AX contact, so verdict checks never trip
+/// Electron's screen-reader detection.
+struct AXTargetApp: Sendable {
+  var pid: pid_t
+  var bundleID: String
+}
+
 // MARK: - AXReaderClient
 
 @DependencyClient
 struct AXReaderClient {
+  /// Resolves the app under `region` without touching its AX tree.
+  var targetApp: @Sendable (_ region: CGRect) async -> AXTargetApp?
   /// Reads the AX tree of the app owning the topmost window under `region`
   /// (AppKit global coordinates, bottom-left origin). Returns nil when the
   /// process lacks Accessibility permission, no window is under the region,
-  /// or the tree yields nothing.
+  /// or the tree yields nothing. Sets Electron's AXManualAccessibility and
+  /// records the pid so the bridge can be released later.
   var readLines: @Sendable (_ region: CGRect) async -> AXReadResult?
+  /// Clears AXManualAccessibility on one app — used the moment an OCR verdict
+  /// makes its tree unnecessary, so the app drops screen-reader mode.
+  var releaseBridge: @Sendable (_ pid: pid_t) async -> Void
+  /// Clears AXManualAccessibility on every app this session touched — called
+  /// when the live session ends.
+  var releaseAllBridges: @Sendable () async -> Void
 }
 
 // MARK: - AXVerdictMemory
@@ -41,6 +61,9 @@ actor AXVerdictMemory {
   static let shared = AXVerdictMemory()
 
   private var verdicts = [String: Bool]()
+  /// PIDs where AXManualAccessibility was set — Electron apps that currently
+  /// believe a screen reader is attached; released when no longer needed.
+  private var bridgedPIDs = Set<pid_t>()
 
   func verdict(for bundleID: String) -> Bool? {
     verdicts[bundleID]
@@ -49,32 +72,72 @@ actor AXVerdictMemory {
   func set(_ useAX: Bool, for bundleID: String) {
     verdicts[bundleID] = useAX
   }
+
+  func noteBridged(_ pid: pid_t) {
+    bridgedPIDs.insert(pid)
+  }
+
+  func removeBridged(_ pid: pid_t) {
+    bridgedPIDs.remove(pid)
+  }
+
+  func drainBridged() -> [pid_t] {
+    let all = Array(bridgedPIDs)
+    bridgedPIDs.removeAll()
+    return all
+  }
 }
 
 // MARK: - DependencyKey
 
 extension AXReaderClient: DependencyKey {
   static let liveValue = AXReaderClient(
+    targetApp: { region in
+      guard let cgRegion = await cgSpace(region) else { return nil }
+      guard let owner = topmostApp(under: cgRegion) else { return nil }
+      return AXTargetApp(pid: owner.pid, bundleID: owner.bundleID)
+    },
     readLines: { region in
       // Accessibility is a separate TCC grant from Screen Recording. Prompt
       // once; until granted every read returns nil and OCR carries the load.
       guard await AXTrust.check() else { return nil }
-
-      // AppKit rect (bottom-left origin) → CG/AX space (top-left origin).
-      let primaryHeight = await MainActor.run {
-        NSScreen.screens.first?.frame.height ?? 0
-      }
-      guard primaryHeight > 0, region.width > 4, region.height > 4 else { return nil }
-      let cgRegion = CGRect(
-        x: region.minX,
-        y: primaryHeight - region.maxY,
-        width: region.width,
-        height: region.height
-      )
-
+      guard let cgRegion = await cgSpace(region) else { return nil }
       guard let owner = topmostApp(under: cgRegion) else { return nil }
+      await AXVerdictMemory.shared.noteBridged(owner.pid)
       return readTree(pid: owner.pid, bundleID: owner.bundleID, region: cgRegion)
+    },
+    releaseBridge: { pid in
+      setManualAccessibility(false, pid: pid)
+      await AXVerdictMemory.shared.removeBridged(pid)
+    },
+    releaseAllBridges: {
+      for pid in await AXVerdictMemory.shared.drainBridged() {
+        setManualAccessibility(false, pid: pid)
+      }
     }
+  )
+}
+
+/// AppKit rect (bottom-left origin) → CG/AX space (top-left origin).
+private func cgSpace(_ region: CGRect) async -> CGRect? {
+  let primaryHeight = await MainActor.run {
+    NSScreen.screens.first?.frame.height ?? 0
+  }
+  guard primaryHeight > 0, region.width > 4, region.height > 4 else { return nil }
+  return CGRect(
+    x: region.minX,
+    y: primaryHeight - region.maxY,
+    width: region.width,
+    height: region.height
+  )
+}
+
+private func setManualAccessibility(_ enabled: Bool, pid: pid_t) {
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetAttributeValue(
+    app,
+    "AXManualAccessibility" as CFString,
+    enabled ? kCFBooleanTrue : kCFBooleanFalse
   )
 }
 
@@ -218,6 +281,7 @@ private func readTree(pid: pid_t, bundleID: String, region: CGRect) -> AXReadRes
     return abs(a.minY - b.minY) < 0.004 ? a.minX < b.minX : a.minY < b.minY
   }
   return AXReadResult(
+    pid: pid,
     bundleID: bundleID,
     lines: visible,
     visibleChars: visibleChars,

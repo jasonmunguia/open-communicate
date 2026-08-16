@@ -162,7 +162,10 @@ struct CaptureFeature {
           .cancel(id: CancelID.live),
           .cancel(id: CancelID.translation),
           .cancel(id: CancelID.preTranslate),
-          .cancel(id: CancelID.background)
+          .cancel(id: CancelID.background),
+          // Electron apps we bridged think a screen reader is attached; the
+          // session is over, so let them drop screen-reader mode.
+          .run { [axReader] _ in await axReader.releaseAllBridges() }
         )
 
       case .selectRegionRequested:
@@ -345,7 +348,9 @@ struct CaptureFeature {
           return .merge(
             .cancel(id: CancelID.live),
             .cancel(id: CancelID.translation),
-            .cancel(id: CancelID.preTranslate)
+            .cancel(id: CancelID.preTranslate),
+            // Capture stopped — release any Electron screen-reader bridges.
+            .run { [axReader] _ in await axReader.releaseAllBridges() }
           )
         }
 
@@ -723,26 +728,49 @@ struct CaptureFeature {
     // Per-app AX-vs-OCR gate. Verdict unknown: run OCR (the safe baseline) AND
     // an AX read, judge richness, and remember for the session. AX verdict:
     // read the tree only — no recognition cost, which is what affords the
-    // fast tick. OCR verdict: skip AX entirely.
+    // fast tick. OCR verdict: ZERO AX contact from then on — Electron apps
+    // flip into screen-reader mode when an assistive client reads their tree,
+    // so the app under the overlay must never be touched once OCR won.
     var result: OCRResult
     var usedAX = false
     var offscreen = [String]()
-    let axResult = await axReader.readLines(overlayFrame.rect)
-    if let axResult, let known = await AXVerdictMemory.shared.verdict(for: axResult.bundleID), known {
+    let targetApp = await axReader.targetApp(overlayFrame.rect)
+    let knownVerdict: Bool? = if let targetApp {
+      await AXVerdictMemory.shared.verdict(for: targetApp.bundleID)
+    } else {
+      nil
+    }
+    if knownVerdict == true, let axResult = await axReader.readLines(overlayFrame.rect) {
       result = OCRResult(lines: axResult.lines)
       usedAX = true
       offscreen = axResult.offscreenTexts
-    } else {
+    } else if knownVerdict != nil {
+      // OCR verdict (or an AX-verdict read that failed this tick): recognize
+      // pixels; for OCR-verdict apps the tree is never touched again.
       result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
         try await ocr.recognizeText(image, settings.languages.source)
       }
-      if let axResult, await AXVerdictMemory.shared.verdict(for: axResult.bundleID) == nil {
+    } else {
+      // Verdict unknown: OCR carries the tick; judge against one AX read.
+      result = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
+        try await ocr.recognizeText(image, settings.languages.source)
+      }
+      if
+        let targetApp,
+        let axResult = await axReader.readLines(overlayFrame.rect),
+        axResult.bundleID == targetApp.bundleID
+      {
         // Judge: AX wins when it carries at least ~60% of what OCR sees (or a
         // solid floor when OCR itself found little). AX text is exact where
         // OCR is lossy, so a modest ratio is enough evidence of coverage.
         let ocrChars = result.lines.reduce(0) { $0 + $1.text.count }
         let useAX = axResult.visibleChars >= max(40, ocrChars * 3 / 5)
         await AXVerdictMemory.shared.set(useAX, for: axResult.bundleID)
+        if !useAX {
+          // The tree isn't needed — release the Electron bridge immediately
+          // so the app (e.g. VSCode) drops screen-reader mode.
+          await axReader.releaseBridge(axResult.pid)
+        }
         Log.capture.info(
           "AX verdict for \(axResult.bundleID, privacy: .public): \(useAX ? "AX" : "OCR", privacy: .public) (ax=\(axResult.visibleChars) ocr=\(ocrChars) chars)"
         )
