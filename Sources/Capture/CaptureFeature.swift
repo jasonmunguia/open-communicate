@@ -92,6 +92,11 @@ struct CaptureFeature {
     /// to snap to the new frame even when it's already on screen.
     var overlayPlacementID = 0
     var translationCache = [TranslationCacheKey: String]()
+    /// The last detection pass UNFILTERED (noise and same-language lines
+    /// included), so an instant target switch can reconsider every line —
+    /// a line skipped for the old target may need rendering for the new one.
+    var allDetectedLines = [OCRResult.Line]()
+    var allDetectedStyles = [OverlayLineStyle?]()
     /// Target-language codes the engine has successfully translated INTO this
     /// session. Evidence gate for the model banner: once anything reached a
     /// target, that target's model is proven installed, so a failing batch is
@@ -146,6 +151,8 @@ struct CaptureFeature {
         state.isCapturing = false
         state.isTranslating = false
         state.overlayLines = []
+        state.allDetectedLines = []
+        state.allDetectedStyles = []
         state.backgroundImageData = nil
         state.isBlurringBackground = false
         state.isPreparingRecognition = false
@@ -343,7 +350,7 @@ struct CaptureFeature {
         }
 
       case .targetChanged:
-        guard state.overlayActive, !state.overlayLines.isEmpty else { return .none }
+        guard state.overlayActive, !state.allDetectedLines.isEmpty else { return .none }
         // Instant part: swap every line to the new target's cache entry right
         // now — hits paint immediately, misses show the bare original. The
         // expensive part (translation sessions for the misses) is debounced so
@@ -381,24 +388,16 @@ struct CaptureFeature {
         )
 
       case .retranslateVisible:
-        guard state.overlayActive, !state.overlayLines.isEmpty else { return .none }
-        // Re-run the standard apply path on the current line set: it reuses
-        // line identity, pulls cache hits, and kicks translation batches for
-        // whatever the new target still misses.
-        let lines = state.overlayLines.map { line in
-          OCRResult.Line(
-            boundingBoxNormalized: line.box,
-            text: line.sourceText,
-            rowCount: line.rowCount,
-            isVerticalBlock: line.isVerticalBlock,
-            verticalCharScale: line.verticalCharScale
-          )
-        }
+        guard state.overlayActive, !state.allDetectedLines.isEmpty else { return .none }
+        // Re-run the standard apply path on the UNFILTERED detection set: it
+        // reconsiders lines the old target filtered out (e.g. English lines
+        // while targeting English), reuses line identity, pulls cache hits,
+        // and kicks translation batches for whatever the new target misses.
         let synthetic = LiveCapture(
           imageData: nil,
           imageSize: state.imageSize,
-          result: OCRResult(lines: lines),
-          styles: state.overlayLines.map(\.style)
+          result: OCRResult(lines: state.allDetectedLines),
+          styles: state.allDetectedStyles
         )
         return applyOCRResult(synthetic, into: &state)
 
@@ -424,7 +423,7 @@ struct CaptureFeature {
 
         // Dedupe, drop what's cached or already in the target language, and
         // cap the batch so a huge page can't flood the translation daemon.
-        let unique = Array(Set(texts)).prefix(150)
+        let unique = Array(Set(texts.filter(isTranslatable))).prefix(150)
         let sources = languageDetection.resolveSources(for: Array(unique), configured: configured)
         var keys = [UUID: TranslationCacheKey]()
         var groups = [String: (source: Locale.Language, items: [TranslationLine])]()
@@ -492,7 +491,13 @@ struct CaptureFeature {
         state.translationUnavailable = false
         state.successfulTargets.insert(key.target)
         if let index = state.overlayLines.firstIndex(where: { $0.id == lineID }) {
-          state.overlayLines[index].translated = translated
+          if translated == state.overlayLines[index].sourceText {
+            // Identity translation — rendering it adds nothing; drop the line
+            // (the cache entry keeps future passes from re-asking).
+            state.overlayLines.remove(at: index)
+          } else {
+            state.overlayLines[index].translated = translated
+          }
         }
         return .none
       }
@@ -509,9 +514,23 @@ struct CaptureFeature {
     .run { [ocr] _ in await ocr.warmUp() }
   }
 
+  /// Whether a line is worth translating at all: at least two characters and
+  /// at least one letter. Filters the "?" chips over icon buttons, lone
+  /// symbols, numbers, and separators — noise where translation adds nothing.
+  private func isTranslatable(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 2 else { return false }
+    return trimmed.unicodeScalars.contains { CharacterSet.letters.contains($0) }
+  }
+
   private func applyOCRResult(_ capture: LiveCapture, into state: inout State) -> Effect<Action> {
     let result = capture.result
     let windowMode = state.settings.overlay.liveMode == .window
+
+    // Remember the unfiltered pass — an instant target switch reconsiders
+    // every line, including ones filtered out for the current target.
+    state.allDetectedLines = result.lines
+    state.allDetectedStyles = capture.styles
 
     guard !result.lines.isEmpty else {
       state.overlayLines = []
@@ -543,19 +562,26 @@ struct CaptureFeature {
     var groups = [String: (source: Locale.Language, items: [TranslationLine])]()
 
     for (index, line) in result.lines.enumerated() {
+      // Noise filter: nothing draws where translation adds nothing — symbol
+      // and single-character lines, lines already in the target language, and
+      // lines whose translation came back identical to the source.
+      guard isTranslatable(line.text) else { continue }
       let source = lineSources[index].localeLanguage
-      let sameLanguage = source.languageCode == target.languageCode
+      guard source.languageCode != target.languageCode else { continue }
       let key = TranslationCacheKey(
         source: source.maximalIdentifier,
         strategy: strategy,
         target: targetLanguage.code,
         text: line.text
       )
-      let cached = sameLanguage ? line.text : cache[key]
-      // A cache hit is engine evidence too — those entries only exist because
-      // a translation into this target once succeeded.
-      if cached != nil, !sameLanguage {
+      let cached = cache[key]
+      if let cached {
+        // A cache hit is engine evidence too — those entries only exist
+        // because a translation into this target once succeeded.
         state.successfulTargets.insert(targetLanguage.code)
+        // Identity translation: the "translated" text is the source text —
+        // drawing it would just repaint what's already on screen.
+        if cached == line.text { continue }
       }
 
       // Freshly sampled every tick — the pixels behind a line can change
