@@ -1451,8 +1451,15 @@ struct CaptureFeature {
       appWindows[window.bundleID]?.append(window)
     }
 
-    var axCoveredAreas = [CGRect]()
+    var axCoveredAreas = [CoveredRegion]()
     var axAppCount = 0
+
+    /// Windows stacked in front of `window` — order 0 is frontmost.
+    func windowsInFront(of window: AXWindowInfo) -> [CGRect] {
+      windows
+        .filter { $0.order < window.order && $0.windowID != window.windowID }
+        .map(\.normalizedFrame)
+    }
     // Why each visible app produced (or did not produce) text this tick. An
     // app that yields nothing must be VISIBLE in the log, not silent — the
     // WhatsApp investigation cost a day precisely because it appeared nowhere.
@@ -1466,7 +1473,7 @@ struct CaptureFeature {
     // windows owned by DOM mode are marked covered, so neither the AX pass
     // nor OCR contributes anything inside them.
     for window in windows where domOwnedWindows.contains(window.windowID) {
-      axCoveredAreas.append(window.normalizedFrame)
+      axCoveredAreas.append(CoveredRegion(rect: window.normalizedFrame, occluders: windowsInFront(of: window)))
       sourceByApp[window.bundleID] = "DOM (in-page)"
     }
     let domOwnedBundles = Set(
@@ -1553,7 +1560,9 @@ struct CaptureFeature {
       lines.append(contentsOf: LineMerger.merge(kept, pixelSize: framePixelSize))
       mergeMs += (CFAbsoluteTimeGetCurrent() - mergeStart) * 1000
       offscreen.append(contentsOf: axResult.offscreenTexts)
-      axCoveredAreas.append(contentsOf: appWindowList.map(\.normalizedFrame))
+      axCoveredAreas.append(contentsOf: appWindowList.map { window in
+        CoveredRegion(rect: window.normalizedFrame, occluders: windowsInFront(of: window))
+      })
       usedAX = true
       axAppCount += 1
     }
@@ -1914,6 +1923,24 @@ struct CaptureFeature {
   /// must fit well inside it or the loop falls behind and never recovers.
   private static let sampleBudgetSeconds: Double = 0.05
 
+  /// A window's claimed area MINUS whatever is stacked in front of it.
+  ///
+  /// Claiming a whole window rect assumed nothing overlapped it. When
+  /// WhatsApp sits fully inside Arc's rect but in front of it, Arc's AX claim
+  /// swallowed WhatsApp's pixels, OCR skipped the region, and WhatsApp
+  /// produced zero lines. Both consumers of the covered set are point tests,
+  /// so subtracting occluders needs no rectangle geometry — just ask whether
+  /// the point is inside this window and not inside anything above it.
+  struct CoveredRegion {
+    var rect: CGRect
+    var occluders: [CGRect]
+
+    func contains(_ point: CGPoint) -> Bool {
+      guard rect.contains(point) else { return false }
+      return !occluders.contains { $0.contains(point) }
+    }
+  }
+
   /// Grid tiles a normalized rect touches.
   private func tilesOf(_ rect: CGRect) -> Set<Int> {
     let x0 = max(0, min(Grid.columns - 1, Int(rect.minX * CGFloat(Grid.columns))))
@@ -1936,7 +1963,7 @@ struct CaptureFeature {
   /// Share of the capture region no AX-sourced window claims, by sampling a
   /// coarse grid. Cheap and good enough to decide whether pixels are needed
   /// this tick (exact rectangle subtraction would cost more than it saves).
-  private func uncoveredFraction(of covered: [CGRect]) -> CGFloat {
+  private func uncoveredFraction(of covered: [CoveredRegion]) -> CGFloat {
     guard !covered.isEmpty else { return 1 }
     let columns = 32
     let rows = 20
