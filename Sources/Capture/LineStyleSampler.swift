@@ -154,8 +154,11 @@ enum LineStyleSampler {
     // line's LENGTH (a short translation over a long headline leaves most of
     // the original showing), so the horizontal pad tracks box width, not just
     // glyph height — that is what left "…IGENCI" and the menu-bar tail behind.
-    let padX: CGFloat = min(320, max(14, box.width * 0.45))
-    let padY: CGFloat = min(64, max(8, box.height * 0.6))
+    // Patch area drives every per-pixel loop below, so it is bounded hard.
+    // v13's 320pt horizontal pad made single patches ~1000x200px; at ~100
+    // lines a tick that is tens of millions of pixel visits per frame.
+    let padX: CGFloat = min(96, max(12, box.width * 0.2))
+    let padY: CGFloat = min(32, max(6, box.height * 0.5))
     let patchRect = box.insetBy(dx: -padX, dy: -padY)
       .intersection(CGRect(x: 0, y: 0, width: width, height: height))
     if patchRect.width >= 4, patchRect.height >= 4, let patchCrop = image.cropping(to: patchRect) {
@@ -242,22 +245,37 @@ enum LineStyleSampler {
     let tile = 8
     let tw = (w + tile - 1) / tile
     let th = (h + tile - 1) / tile
+    // Per-tile background estimate. A 256-bucket histogram gives the median
+    // in one pass with no allocation and no sort — the previous version built
+    // three Double arrays per tile and sorted each, which is where the
+    // profiler found 476 of 1890 samples.
     var tileMedian = [Double](repeating: 0, count: tw * th * 3)
-    var samples = [[Double]](repeating: [], count: 3)
+    var histogram = [Int](repeating: 0, count: 256)
     for ty in 0 ..< th {
       for tx in 0 ..< tw {
-        for channel in 0 ..< 3 { samples[channel].removeAll(keepingCapacity: true) }
-        for y in ty * tile ..< min(h, (ty + 1) * tile) {
-          for x in tx * tile ..< min(w, (tx + 1) * tile) {
-            let offset = (y * w + x) * 4
-            samples[0].append(Double(px[offset]))
-            samples[1].append(Double(px[offset + 1]))
-            samples[2].append(Double(px[offset + 2]))
+        let yEnd = min(h, (ty + 1) * tile)
+        let xEnd = min(w, (tx + 1) * tile)
+        for channel in 0 ..< 3 {
+          for index in 0 ..< 256 { histogram[index] = 0 }
+          var count = 0
+          var y = ty * tile
+          while y < yEnd {
+            var x = tx * tile
+            while x < xEnd {
+              histogram[Int(px[(y * w + x) * 4 + channel])] += 1
+              count += 1
+              x += 2
+            }
+            y += 2
           }
-        }
-        for channel in 0 ..< 3 where !samples[channel].isEmpty {
-          let sorted = samples[channel].sorted()
-          tileMedian[(ty * tw + tx) * 3 + channel] = sorted[sorted.count / 2]
+          guard count > 0 else { continue }
+          var seen = 0
+          var value = 0
+          for bucket in 0 ..< 256 {
+            seen += histogram[bucket]
+            if seen >= count / 2 { value = bucket; break }
+          }
+          tileMedian[(ty * tw + tx) * 3 + channel] = Double(value)
         }
       }
     }
@@ -366,39 +384,48 @@ enum LineStyleSampler {
     // aren't the only evidence. Median beats mean here — a few anti-aliased
     // fringe pixels that survived the mask drag a mean toward the glyph
     // colour and leave a grey haze, while the median ignores them.
+    // Fill colour per tile: the median of that tile's UNMASKED pixels, via the
+    // same histogram trick. Falls back to the tile's overall median (already
+    // computed) when a tile is almost entirely glyph.
     var tileColor = [Double](repeating: 0, count: tw * th * 3)
     var tileValid = [Bool](repeating: false, count: tw * th)
-    var bucket = [[Double]](repeating: [], count: 3)
     for ty in 0 ..< th {
       for tx in 0 ..< tw {
-        for channel in 0 ..< 3 { bucket[channel].removeAll(keepingCapacity: true) }
-        let yStart = max(0, (ty - 1) * tile)
-        let yEnd = min(h, (ty + 2) * tile)
-        let xStart = max(0, (tx - 1) * tile)
-        let xEnd = min(w, (tx + 2) * tile)
-        var y = yStart
-        while y < yEnd {
-          var x = xStart
-          while x < xEnd {
-            if !dilated[y * w + x] {
-              let offset = (y * w + x) * 4
-              bucket[0].append(Double(px[offset]))
-              bucket[1].append(Double(px[offset + 1]))
-              bucket[2].append(Double(px[offset + 2]))
-            }
-            // Stride keeps a 24x24 neighbourhood cheap without biasing colour.
-            x += 2
-          }
-          y += 2
-        }
-        guard bucket[0].count >= 4 else { continue }
+        let t = ty * tw + tx
+        let yEnd = min(h, (ty + 1) * tile)
+        let xEnd = min(w, (tx + 1) * tile)
+        var unmasked = 0
         for channel in 0 ..< 3 {
-          let sorted = bucket[channel].sorted()
-          tileColor[(ty * tw + tx) * 3 + channel] = sorted[sorted.count / 2]
+          for index in 0 ..< 256 { histogram[index] = 0 }
+          var count = 0
+          var y = ty * tile
+          while y < yEnd {
+            var x = tx * tile
+            while x < xEnd {
+              if !dilated[y * w + x] {
+                histogram[Int(px[(y * w + x) * 4 + channel])] += 1
+                count += 1
+              }
+              x += 1
+            }
+            y += 1
+          }
+          if channel == 0 { unmasked = count }
+          guard count >= 4 else { continue }
+          var seen = 0
+          var value = 0
+          for index in 0 ..< 256 {
+            seen += histogram[index]
+            if seen >= count / 2 { value = index; break }
+          }
+          tileColor[t * 3 + channel] = Double(value)
         }
-        tileValid[ty * tw + tx] = true
+        if unmasked >= 4 {
+          tileValid[t] = true
+        }
       }
     }
+
     // Fully masked tiles borrow from valid neighbors (bold glyphs can own a
     // whole tile); anything still empty falls back to the global background.
     for _ in 0 ..< 3 {
@@ -500,8 +527,8 @@ enum LineStyleSampler {
     return context.makeImage()?.pngData
   }
 
-  private static let erasePatchMaxHeight: CGFloat = 160
-  private static let erasePatchMaxPixels: CGFloat = 300_000
+  private static let erasePatchMaxHeight: CGFloat = 64
+  private static let erasePatchMaxPixels: CGFloat = 60_000
 
   private static func rgbaContext(width: Int, height: Int) -> CGContext? {
     guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }

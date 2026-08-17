@@ -4,6 +4,29 @@ import CoreGraphics
 import Foundation
 import Sharing
 
+// MARK: - RenderableIndex
+
+/// Source texts that currently HAVE a translation, so the capture tick knows
+/// which lines are worth paying pixel-erase for. Shared through an actor
+/// rather than threaded through effect closures, which cannot read live state.
+actor RenderableIndex {
+  static let shared = RenderableIndex()
+
+  private var texts = Set<String>()
+
+  func insert(_ text: String) {
+    texts.insert(text)
+  }
+
+  func insert(contentsOf newTexts: some Sequence<String>) {
+    texts.formUnion(newTexts)
+  }
+
+  func snapshot() -> Set<String> {
+    texts
+  }
+}
+
 // MARK: - CaptureFeature
 
 @Reducer
@@ -729,6 +752,9 @@ struct CaptureFeature {
               var tickCount = 0
               var lastHeartbeat = 0.0
               var lastTickMs = 0.0
+              var overruns = 0
+              var slowdown = 1.0
+              var eraseEnabled = true
               // Whether the current target app is served by AX — drives the
               // fast tick. Sticky across skipped ticks.
               var axMode = false
@@ -757,9 +783,36 @@ struct CaptureFeature {
                     excludedWindowIDs: excludedWindowIDs,
                     previousFrameHash: lastFrameHash,
                     styleMemo: styleMemo,
-                    domOwnedWindows: await DOMOwnership.shared.ownedWindowIDs()
+                    domOwnedWindows: await DOMOwnership.shared.ownedWindowIDs(),
+                    renderableTexts: await RenderableIndex.shared.snapshot(),
+                    eraseEnabled: eraseEnabled
                   )
                 }
+                // WATCHDOG. A tick that outruns its interval degrades the
+                // pipeline instead of pinning a core: first it drops erase
+                // (text still translates), then it widens the interval. The
+                // app must never silently burn 100% CPU again.
+                lastTickMs = (CFAbsoluteTimeGetCurrent() - tickBegan) * 1000
+                let budgetMs = (axMode ? 0.2 : snapshot.capture.interval) * 1000
+                if lastTickMs > budgetMs * 1.5 {
+                  overruns += 1
+                  Log.capture.error(
+                    "Tick overran: \(String(format: "%.0f", lastTickMs), privacy: .public)ms vs \(String(format: "%.0f", budgetMs), privacy: .public)ms budget (overrun \(overruns, privacy: .public))"
+                  )
+                  if overruns >= 3, eraseEnabled {
+                    eraseEnabled = false
+                    Log.capture.error("Degrading: erase disabled, translating text only")
+                  } else if overruns >= 6 {
+                    slowdown = min(4, slowdown * 2)
+                    overruns = 0
+                    Log.capture.error(
+                      "Degrading: capture interval widened \(slowdown, privacy: .public)x"
+                    )
+                  }
+                } else if lastTickMs < budgetMs * 0.5 {
+                  overruns = max(0, overruns - 1)
+                }
+
                 switch result {
                 case .success(let outcome):
                   styleMemo = outcome.styleMemo
@@ -778,8 +831,8 @@ struct CaptureFeature {
                 // AX reads cost no recognition, so the tick can run ~4x faster
                 // — scrolled-in text paints almost immediately. OCR mode keeps
                 // the configured interval.
-                let interval = axMode ? min(0.2, snapshot.capture.interval) : snapshot.capture.interval
-                try await clock.sleep(for: .seconds(interval))
+                let base = axMode ? min(0.2, snapshot.capture.interval) : snapshot.capture.interval
+                try await clock.sleep(for: .seconds(base * slowdown))
               }
             }
             .cancellable(id: CancelID.live, cancelInFlight: true)
@@ -932,7 +985,12 @@ struct CaptureFeature {
       case .domCacheUpdate(let entries):
         state.translationCache.merge(entries) { _, new in new }
         for key in entries.keys { state.successfulTargets.insert(key.target) }
-        return scheduleCacheSave(state)
+        return .merge(
+          .run { [texts = entries.keys.map(\.text)] _ in
+            await RenderableIndex.shared.insert(contentsOf: texts)
+          },
+          scheduleCacheSave(state)
+        )
 
       case .toggleLiveRequested:
         guard state.overlayActive else { return .none }
@@ -1001,12 +1059,17 @@ struct CaptureFeature {
       case .cacheLoaded(let loaded):
         // In-memory entries win — they're newer than anything on disk.
         state.translationCache.merge(loaded) { current, _ in current }
-        return .none
+        return .run { [texts = loaded.keys.map(\.text)] _ in
+          await RenderableIndex.shared.insert(contentsOf: texts)
+        }
 
       case .cacheWarmed(let key, let translated):
         state.translationCache[key] = translated
         state.successfulTargets.insert(key.target)
-        return scheduleCacheSave(state)
+        return .merge(
+          .run { [text = key.text] _ in await RenderableIndex.shared.insert(text) },
+          scheduleCacheSave(state)
+        )
 
       case .translationCompleted:
         state.isTranslating = false
@@ -1025,9 +1088,11 @@ struct CaptureFeature {
 
       case .translationResponse(let lineID, let key, let translated):
         state.translationCache[key] = translated
+        let indexText = key.text
         // A real translation arrived — the model is installed after all.
         state.translationUnavailable = false
         state.successfulTargets.insert(key.target)
+        defer { }
         if let pickedAt = state.targetPickedAt {
           let elapsed = (CFAbsoluteTimeGetCurrent() - pickedAt) * 1000
           Log.translation.notice(
@@ -1046,7 +1111,7 @@ struct CaptureFeature {
             state.overlayLines[index].translated = translated
           }
         }
-        return .none
+        return .run { _ in await RenderableIndex.shared.insert(indexText) }
       }
     }
   }
@@ -1278,7 +1343,9 @@ struct CaptureFeature {
     excludedWindowIDs: [CGWindowID],
     previousFrameHash: Int?,
     styleMemo: [StyleMemoKey: OverlayLineStyle?],
-    domOwnedWindows: Set<CGWindowID>
+    domOwnedWindows: Set<CGWindowID>,
+    renderableTexts: Set<String>,
+    eraseEnabled: Bool
   ) async throws -> TickOutcome {
     let tickStart = CFAbsoluteTimeGetCurrent()
     // The live overlay is always placed over a region while running, so capture
@@ -1469,19 +1536,48 @@ struct CaptureFeature {
 
     // Native-look colors: re-sample only lines whose text or frame changed;
     // everything else reuses the memoized style from previous ticks.
+    // ONLY sample lines that can actually render this frame.
+    //
+    // Erase is per-pixel work; translation runs at ~130 chars/second. Sampling
+    // every detected line meant doing the most expensive work in the app for
+    // ~100 lines whose translations would not exist for tens of seconds — and
+    // on a full screen that pinned a core and wedged the tick entirely. A line
+    // earns its patch once it HAS a translation (cache hit or arrived
+    // earlier); newly translated lines get theirs on the next tick, one tick
+    // late and free of charge.
     var newMemo = [StyleMemoKey: OverlayLineStyle?]()
     var styles = [OverlayLineStyle?]()
     styles.reserveCapacity(result.lines.count)
+    let sampleDeadline = CFAbsoluteTimeGetCurrent() + Self.sampleBudgetSeconds
+    var sampled = 0
+    var skippedForBudget = 0
     for line in result.lines {
       let key = StyleMemoKey(text: line.text, box: line.boundingBoxNormalized)
-      let style: OverlayLineStyle?
       if let memoized = styleMemo[key] ?? newMemo[key] {
-        style = memoized
-      } else {
-        style = LineStyleSampler.style(for: line, in: image)
+        newMemo[key] = memoized
+        styles.append(memoized)
+        continue
       }
+      guard eraseEnabled, renderableTexts.contains(line.text) else {
+        styles.append(nil)
+        continue
+      }
+      // Hard time budget: a tick may never outrun its own interval. Lines
+      // beyond the budget simply wait for the next tick.
+      guard CFAbsoluteTimeGetCurrent() < sampleDeadline else {
+        skippedForBudget += 1
+        styles.append(nil)
+        continue
+      }
+      let style = LineStyleSampler.style(for: line, in: image)
       newMemo[key] = style
       styles.append(style)
+      sampled += 1
+    }
+    if skippedForBudget > 0 {
+      Log.capture.notice(
+        "Sampling budget hit: \(sampled, privacy: .public) sampled, \(skippedForBudget, privacy: .public) deferred to next tick"
+      )
     }
 
     let sampleMs = (CFAbsoluteTimeGetCurrent() - sampleStart) * 1000
@@ -1696,6 +1792,10 @@ struct CaptureFeature {
     }
     return seen
   }
+
+  /// Ceiling on pixel sampling per tick. The AX tick is 200ms, so erase work
+  /// must fit well inside it or the loop falls behind and never recovers.
+  private static let sampleBudgetSeconds: Double = 0.05
 
   /// Grid tiles a normalized rect touches.
   private func tilesOf(_ rect: CGRect) -> Set<Int> {
