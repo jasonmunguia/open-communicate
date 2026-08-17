@@ -379,6 +379,7 @@ struct CaptureFeature {
               var promptedPairs = Set<String>()
               var loggedCapabilities = Set<String>()
               var lastDomHeartbeat = 0.0
+              var lastForcedPass = [String: Double]()
               while !Task.isCancelled {
                 let snapshot = settings.wrappedValue
                 let target = snapshot.languages.target
@@ -445,14 +446,35 @@ struct CaptureFeature {
                   let windowIndex = ref.index
                   let tabKey = "\(bundleID)#\(windowIndex)"
 
-                  guard await browserBridge.isDirty(bundleID, windowIndex) else { continue }
+                  // SAFETY VALVE. The page's dirty flag gates each pass, and a
+                  // flag stuck false kills DOM mode permanently and silently —
+                  // which is a plausible reading of "matched, then nothing".
+                  // Force a pass at least every 5s regardless.
+                  let sinceForced = CFAbsoluteTimeGetCurrent() - (lastForcedPass[tabKey] ?? 0)
+                  let dirty = await browserBridge.isDirty(bundleID, windowIndex)
+                  if !dirty, sinceForced < 5 {
+                    if domNow - lastDomHeartbeat < 0.01 {
+                      Log.capture.error("DOM \(tabKey, privacy: .public): not dirty, skipping pass")
+                    }
+                    continue
+                  }
+                  lastForcedPass[tabKey] = CFAbsoluteTimeGetCurrent()
+                  Log.capture.error(
+                    "DOM \(tabKey, privacy: .public): collect start (dirty=\(dirty, privacy: .public))"
+                  )
                   let started = CFAbsoluteTimeGetCurrent()
                   guard let page = await browserBridge.collect(bundleID, windowIndex, 400) else {
+                    Log.capture.error(
+                      "DOM \(tabKey, privacy: .public): collect FAILED after \(String(format: "%.0f", (CFAbsoluteTimeGetCurrent() - started) * 1000), privacy: .public)ms — see preceding osascript error"
+                    )
                     unavailable.insert(bundleID)
                     await DOMOwnership.shared.markUnavailable(bundleID)
                     await send(.domUnavailable(bundleID: bundleID))
                     continue
                   }
+                  Log.capture.error(
+                    "DOM \(tabKey, privacy: .public): parsed \(page.nodes.count, privacy: .public) nodes in \(String(format: "%.0f", (CFAbsoluteTimeGetCurrent() - started) * 1000), privacy: .public)ms from \(page.url, privacy: .public)"
+                  )
                   await DOMOwnership.shared.claim(
                     windowID: screenWindow.windowID, bundleID: bundleID, windowIndex: windowIndex
                   )
@@ -524,6 +546,10 @@ struct CaptureFeature {
                       "Browser engine for \(pairKey, privacy: .public): model \(engine.availability, privacy: .public), enablement card \(shown ? "shown" : "suppressed", privacy: .public)"
                     )
                   }
+
+                  Log.capture.error(
+                    "DOM \(tabKey, privacy: .public): \(ready.count, privacy: .public) from cache, \(pending.count, privacy: .public) queued for translation"
+                  )
 
                   // Cache hits land immediately — this is the instant-switch
                   // contract, identical to the overlay's.
@@ -1407,7 +1433,12 @@ struct CaptureFeature {
     var offscreen = [String]()
     var usedAX = false
 
+    let enumerateStart = CFAbsoluteTimeGetCurrent()
     let windows = await axReader.visibleWindows(overlayFrame.rect)
+    let enumerateMs = (CFAbsoluteTimeGetCurrent() - enumerateStart) * 1000
+    var walkMs = 0.0
+    var ocrMs = 0.0
+    var mergeMs = 0.0
     // One AX read per app (not per window), front-most apps first, capped so a
     // crowded screen can't blow the tick budget.
     var appOrder = [String]()
@@ -1422,6 +1453,13 @@ struct CaptureFeature {
 
     var axCoveredAreas = [CGRect]()
     var axAppCount = 0
+    // Why each visible app produced (or did not produce) text this tick. An
+    // app that yields nothing must be VISIBLE in the log, not silent — the
+    // WhatsApp investigation cost a day precisely because it appeared nowhere.
+    var sourceByApp = [String: String]()
+    for window in windows where sourceByApp[window.bundleID] == nil {
+      sourceByApp[window.bundleID] = "pending"
+    }
 
     // COEXISTENCE. A window translated in the page must never also be
     // translated in pixels: that would double-translate and ghost. Browser
@@ -1429,6 +1467,7 @@ struct CaptureFeature {
     // nor OCR contributes anything inside them.
     for window in windows where domOwnedWindows.contains(window.windowID) {
       axCoveredAreas.append(window.normalizedFrame)
+      sourceByApp[window.bundleID] = "DOM (in-page)"
     }
     let domOwnedBundles = Set(
       windows.filter { domOwnedWindows.contains($0.windowID) }.map(\.bundleID)
@@ -1437,10 +1476,27 @@ struct CaptureFeature {
     for bundleID in appOrder where !domOwnedBundles.contains(bundleID) {
       // Two apps per tick, not three: each costs a bounded tree walk and the
       // whole text stage has to fit inside the tick interval.
-      guard axAppCount < 2 else { break }
+      guard axAppCount < 2 else {
+        if sourceByApp[bundleID] == "pending" { sourceByApp[bundleID] = "skipped (AX budget)" }
+        break
+      }
       guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
-      guard await AXVerdictMemory.shared.verdict(for: bundleID) == true else { continue }
-      guard let axResult = await axReader.readApp(front.pid, bundleID, overlayFrame.rect) else { continue }
+      let verdict = await AXVerdictMemory.shared.verdict(for: bundleID)
+      guard verdict == true else {
+        if sourceByApp[bundleID] == "pending" {
+          sourceByApp[bundleID] = verdict == false
+            ? (AXSourcePolicy.isForcedOCR(bundleID) ? "OCR (policy)" : "OCR (verdict)")
+            : "OCR (unjudged)"
+        }
+        continue
+      }
+      let walkStart = CFAbsoluteTimeGetCurrent()
+      let axRead = await axReader.readApp(front.pid, bundleID, overlayFrame.rect)
+      walkMs += (CFAbsoluteTimeGetCurrent() - walkStart) * 1000
+      guard let axResult = axRead else {
+        sourceByApp[bundleID] = "AX (read failed)"
+        continue
+      }
       if axResult.isAnnouncementHeavy {
         await AXVerdictMemory.shared.set(false, for: bundleID)
         await axReader.releaseBridge(front.pid)
@@ -1486,10 +1542,16 @@ struct CaptureFeature {
           "Dropped \(escaped, privacy: .public) line(s) from \(bundleID, privacy: .public) outside their source window"
         )
       }
-      guard !kept.isEmpty else { continue }
+      sourceByApp[bundleID] = "AX"
+      guard !kept.isEmpty else {
+        sourceByApp[bundleID] = "AX (0 lines)"
+        continue
+      }
       // Chromium hands back one box per inline fragment; stitch them into
       // real lines BEFORE translation so the engine sees sentences.
+      let mergeStart = CFAbsoluteTimeGetCurrent()
       lines.append(contentsOf: LineMerger.merge(kept, pixelSize: framePixelSize))
+      mergeMs += (CFAbsoluteTimeGetCurrent() - mergeStart) * 1000
       offscreen.append(contentsOf: axResult.offscreenTexts)
       axCoveredAreas.append(contentsOf: appWindowList.map(\.normalizedFrame))
       usedAX = true
@@ -1500,9 +1562,11 @@ struct CaptureFeature {
     // window whose app is OCR-sourced or still unjudged.
     let uncovered = uncoveredFraction(of: axCoveredAreas)
     if uncovered > 0.05 || lines.isEmpty {
+      let ocrStart = CFAbsoluteTimeGetCurrent()
       let ocrResult = try await withDeadline(CaptureDeadline.ocr, stage: .ocr, clock: clock) { [ocr] in
         try await ocr.recognizeText(image, settings.languages.source)
       }
+      ocrMs = (CFAbsoluteTimeGetCurrent() - ocrStart) * 1000
       let ocrLines = ocrResult.lines.filter { line in
         let center = CGPoint(x: line.boundingBoxNormalized.midX, y: line.boundingBoxNormalized.midY)
         return !axCoveredAreas.contains { $0.contains(center) }
@@ -1542,6 +1606,21 @@ struct CaptureFeature {
       Log.capture.notice(
         "Text source \(bundleID, privacy: .public): \(verdict ? "AX" : "OCR", privacy: .public) (\(reason, privacy: .public))"
       )
+    }
+
+    // One line per visible app, every tick (rate-limited by the caller).
+    if Self.shouldLogSources() {
+      for window in windows {
+        let bundleID = window.bundleID
+        guard let source = sourceByApp[bundleID] else { continue }
+        let owned = lines.filter { window.normalizedFrame.contains(
+          CGPoint(x: $0.boundingBoxNormalized.midX, y: $0.boundingBoxNormalized.midY)
+        ) }.count
+        Log.capture.notice(
+          "Source \(bundleID, privacy: .public): \(source == "pending" ? "OCR (screen)" : source, privacy: .public) -> \(owned, privacy: .public) lines"
+        )
+        sourceByApp[bundleID] = nil
+      }
     }
 
     // Stable top-to-bottom order across mixed sources.
@@ -1604,7 +1683,7 @@ struct CaptureFeature {
 
     let sampleMs = (CFAbsoluteTimeGetCurrent() - sampleStart) * 1000
     Log.capture.notice(
-      "Tick \(usedAX ? "AX" : "OCR", privacy: .public): capture \(String(format: "%.0f", captureMs), privacy: .public)ms + text \(String(format: "%.0f", textMs), privacy: .public)ms + sample \(String(format: "%.0f", sampleMs), privacy: .public)ms = \(String(format: "%.0f", captureMs + textMs + sampleMs), privacy: .public)ms for \(result.lines.count, privacy: .public) lines"
+      "Tick \(usedAX ? "AX" : "OCR", privacy: .public): capture \(String(format: "%.0f", captureMs), privacy: .public) + text \(String(format: "%.0f", textMs), privacy: .public) [enum \(String(format: "%.0f", enumerateMs), privacy: .public) / walk \(String(format: "%.0f", walkMs), privacy: .public) / ocr \(String(format: "%.0f", ocrMs), privacy: .public) / merge \(String(format: "%.0f", mergeMs), privacy: .public)] + sample \(String(format: "%.0f", sampleMs), privacy: .public) = \(String(format: "%.0f", captureMs + textMs + sampleMs), privacy: .public)ms for \(result.lines.count, privacy: .public) lines"
     )
 
     // What fraction of lines could be cleanly erased? Lines without a style
@@ -1819,6 +1898,16 @@ struct CaptureFeature {
       seen.append(bundleID)
     }
     return seen
+  }
+
+  /// Rate limiter for the per-app source lines: informative, not chatty.
+  nonisolated(unsafe) private static var lastSourceLog = 0.0
+
+  private static func shouldLogSources() -> Bool {
+    let now = CFAbsoluteTimeGetCurrent()
+    guard now - lastSourceLog > 5 else { return false }
+    lastSourceLog = now
+    return true
   }
 
   /// Ceiling on pixel sampling per tick. The AX tick is 200ms, so erase work

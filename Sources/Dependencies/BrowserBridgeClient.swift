@@ -614,6 +614,9 @@ private enum BrowserRuntime {
     let errorData = stderr.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
 
+    Log.capture.error(
+      "osascript \(appName, privacy: .public): exit \(process.terminationStatus, privacy: .public), \(data.count, privacy: .public) bytes out, \(errorData.count, privacy: .public) bytes err"
+    )
     guard process.terminationStatus == 0 else {
       let message = String(data: errorData, encoding: .utf8) ?? "unknown"
       // -1743 is "not authorised to send Apple events": the one-time consent
