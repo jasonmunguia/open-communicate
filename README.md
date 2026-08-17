@@ -174,10 +174,12 @@ Settings live in `~/.config/SwiftyCrow/config.toml` and stay in sync with the in
 ## Development
 
 ```sh
-make build     # build the Debug app
-make run       # build, kill any running copy, and launch
-make clean     # clear Tuist and build artifacts
+mise exec -- make build   # build the Debug app
+mise exec -- make run     # build, kill any running copy, and launch
+mise exec -- make clean   # clear Tuist and build artifacts
 ```
+
+(Drop the `mise exec --` prefix if you activated mise in your shell, above.)
 
 Two test suites, neither requiring a Mac GUI. They need [Node.js](https://nodejs.org) and Swift respectively:
 
