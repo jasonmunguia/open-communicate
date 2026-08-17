@@ -80,3 +80,10 @@ buildServer.json
 *.cer
 *.pem
 *.certSigningRequest
+
+### open-communicate local artifacts ###
+# Marker written by the local deploy step; machine-specific.
+.last-built-head
+# Local backup of a previously installed build.
+original-app-backup/
+DerivedData/

@@ -1,6 +1,9 @@
 const stub = require('./domstub.js');
 const fs = require('fs');
-const src = fs.readFileSync('../Resources/BrowserRuntime.js', 'utf8');
+const path = require('path');
+// Resolved from this file, so a fresh clone runs it from anywhere.
+const runtimePath = path.resolve(__dirname, '..', '..', 'Resources', 'BrowserRuntime.js');
+const src = fs.readFileSync(runtimePath, 'utf8');
 function run(cmd, payload = '[]', limit = '400') {
   // Swift uses replacingOccurrences (replaces ALL); mirror that exactly.
   const code = src.replaceAll("'__CMD__'", `'${cmd}'`).replaceAll('__LIMIT__', limit).replaceAll('__PAYLOAD__', payload);

@@ -319,7 +319,7 @@ private let axTextRoles: Set<String> = [
 ]
 
 /// Roles that group other elements. Their AXDescription/AXLabel is usually a
-/// composed screen-reader ANNOUNCEMENT ("Message from Juan, …, 1:43 PM,
+/// composed screen-reader ANNOUNCEMENT ("Message from <name>, …, 1:43 PM,
 /// Received in …"), not visible text, so they only contribute text when no
 /// descendant produced any.
 private let axContainerRoles: Set<String> = [
