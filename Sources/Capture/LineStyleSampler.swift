@@ -496,6 +496,11 @@ enum LineStyleSampler {
     var borderSamples = 0
     for y in ey0 ..< ey1 {
       for x in ex0 ..< ex1 {
+        // Filled pixels carry the FILL colour by construction; comparing them
+        // against the tile's overall median counted the repair itself as
+        // surviving ink and rejected almost every good patch. Residual ink is
+        // ink we never masked.
+        if dilated[y * w + x] { continue }
         let offset = (y * w + x) * 4
         let t = ((y / tile) * tw + x / tile) * 3
         let dr = Double(px[offset]) / 255 - tileMedian[t] / 255
