@@ -29,6 +29,22 @@ extension LanguageDetectionClient: DependencyKey {
   )
 }
 
+/// Detection is pure for a given string, and a screen repeats the same lines
+/// tick after tick — so memoize it. NLLanguageRecognizer over ~150 lines every
+/// tick was a measurable share of the text stage.
+private enum DetectionMemo {
+  nonisolated(unsafe) static var cache = [String: Language]()
+
+  static func lookup(_ text: String, _ compute: () -> Language) -> Language {
+    if let hit = cache[text] { return hit }
+    let value = compute()
+    // Bounded: a long session across many pages must not grow without limit.
+    if cache.count > 4000 { cache.removeAll(keepingCapacity: true) }
+    cache[text] = value
+    return value
+  }
+}
+
 extension LanguageDetectionClient {
   /// Per-text source language for an Auto capture: detect each line (with a
   /// confidence threshold) and fall back to the whole-capture dominant language
@@ -36,7 +52,9 @@ extension LanguageDetectionClient {
   func resolveSources(for texts: [String], configured: Language) -> [Language] {
     guard configured.isAuto else { return Array(repeating: configured, count: texts.count) }
     let fallback = detect(texts.joined(separator: "\n"), 0) ?? .defaultSource
-    return texts.map { detect($0, 0.65) ?? fallback }
+    return texts.map { text in
+      DetectionMemo.lookup(text) { detect(text, 0.65) ?? fallback }
+    }
   }
 }
 

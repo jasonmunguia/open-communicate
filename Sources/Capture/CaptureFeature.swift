@@ -378,6 +378,7 @@ struct CaptureFeature {
               // back to Apple silently rather than nagging.
               var promptedPairs = Set<String>()
               var loggedCapabilities = Set<String>()
+              var lastDomHeartbeat = 0.0
               while !Task.isCancelled {
                 let snapshot = settings.wrappedValue
                 let target = snapshot.languages.target
@@ -387,6 +388,18 @@ struct CaptureFeature {
                 // translated through its own window handle so we reach the tab
                 // the user is actually looking at in that window.
                 let onScreen = visibleChromiumWindows()
+                // UNCONDITIONAL entry marker, before anything that can block.
+                // Every other DOM log sits after an osascript round trip, so
+                // silence used to be ambiguous between "never ran" and "hung
+                // on the Automation consent prompt". Now it is not.
+                let domNow = CFAbsoluteTimeGetCurrent()
+                if domNow - lastDomHeartbeat > 5 {
+                  lastDomHeartbeat = domNow
+                  let names = onScreen.map(\.bundleID).joined(separator: ",")
+                  Log.capture.error(
+                    "DOM attempt: \(onScreen.count, privacy: .public) browser window(s) visible [\(names, privacy: .public)] automation=\(BrowserRuntimePermission.describe(), privacy: .public)"
+                  )
+                }
                 var scriptingWindows = [String: [BrowserWindowRef]]()
                 var browserCaps = [String: BrowserCapabilities]()
                 for bundleID in Set(onScreen.map(\.bundleID)) where !unavailable.contains(bundleID) {
@@ -1215,10 +1228,11 @@ struct CaptureFeature {
       // Freshly sampled every tick — the pixels behind a line can change
       // (window moved, theme switched) even when its text didn't.
       let style = index < capture.styles.count ? capture.styles[index] : nil
-      // No usable patch (degenerate crop, or a blank/failed capture area with
-      // no measurable contrast) — draw nothing rather than stamp a rectangle
-      // of guessed background over live content.
-      if sampledStyles, style == nil { continue }
+      // A missing style no longer hides the line. The sampler now always
+      // returns one (clean erase, best-effort erase, or chip), so nil means
+      // the pixels were unreadable — rare — and even then the translation is
+      // worth more than the blank space where it used to be.
+      _ = sampledStyles
 
       var overlayLine: OverlayLine
       if var bucket = reused[line.text], let recycled = bucket.popLast() {
@@ -1421,7 +1435,9 @@ struct CaptureFeature {
     )
 
     for bundleID in appOrder where !domOwnedBundles.contains(bundleID) {
-      guard axAppCount < 3 else { break }
+      // Two apps per tick, not three: each costs a bounded tree walk and the
+      // whole text stage has to fit inside the tick interval.
+      guard axAppCount < 2 else { break }
       guard let appWindowList = appWindows[bundleID], let front = appWindowList.first else { continue }
       guard await AXVerdictMemory.shared.verdict(for: bundleID) == true else { continue }
       guard let axResult = await axReader.readApp(front.pid, bundleID, overlayFrame.rect) else { continue }
@@ -1449,12 +1465,17 @@ struct CaptureFeature {
         // that strip — a y-only test is what let mis-mapped lines masquerade as
         // menu-bar items in v7.
         let inMenuBar = front.order == 0 && box.maxY <= menuBarFraction
+        // Finder owns the desktop: icon labels are real, visible text that
+        // legitimately sits outside any Finder WINDOW, so containment can
+        // never hold for them. Exempt it the way the menu bar is exempted,
+        // instead of logging 24 dropped lines every single tick.
+        let isDesktopOwner = bundleID == "com.apple.finder"
         let inOwnWindow = appWindowList.contains { window in
           let overlap = window.normalizedFrame.intersection(box)
           guard !overlap.isNull, box.width > 0, box.height > 0 else { return false }
           return (overlap.width * overlap.height) / (box.width * box.height) >= 0.9
         }
-        guard inOwnWindow || inMenuBar else {
+        guard inOwnWindow || inMenuBar || isDesktopOwner else {
           escaped += 1
           return false
         }
@@ -1548,6 +1569,7 @@ struct CaptureFeature {
     var newMemo = [StyleMemoKey: OverlayLineStyle?]()
     var styles = [OverlayLineStyle?]()
     styles.reserveCapacity(result.lines.count)
+    LineStyleSampler.resetTally()
     let sampleDeadline = CFAbsoluteTimeGetCurrent() + Self.sampleBudgetSeconds
     var sampled = 0
     var skippedForBudget = 0
@@ -1588,10 +1610,16 @@ struct CaptureFeature {
     // What fraction of lines could be cleanly erased? Lines without a style
     // render nothing at all now (no blur), so this is the honest quality
     // number for the erase path.
-    let erasedCount = styles.reduce(0) { $0 + ($1?.erased == true ? 1 : 0) }
+    let cleanCount = styles.reduce(0) { $0 + ($1?.quality == .clean ? 1 : 0) }
+    let bestEffortCount = styles.reduce(0) { $0 + ($1?.quality == .bestEffort ? 1 : 0) }
+    let chipCount = styles.reduce(0) { $0 + ($1?.quality == .chip ? 1 : 0) }
     if !styles.isEmpty {
+      let reasons = LineStyleSampler.tally
+        .sorted { $0.value > $1.value }
+        .map { "\($0.key)=\($0.value)" }
+        .joined(separator: " ")
       Log.capture.notice(
-        "Erase coverage: \(erasedCount, privacy: .public)/\(styles.count, privacy: .public) lines erased, \(styles.count - erasedCount, privacy: .public) dropped"
+        "Erase coverage: \(cleanCount, privacy: .public) clean, \(bestEffortCount, privacy: .public) best-effort, \(chipCount, privacy: .public) chip of \(styles.count, privacy: .public) — ALL rendered [\(reasons, privacy: .public)]"
       )
     }
 

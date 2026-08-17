@@ -365,6 +365,42 @@ extension BrowserBridgeClient: DependencyKey {
   )
 }
 
+// MARK: - BrowserRuntimePermission
+
+/// Whether this app may script other apps (Apple Events / Automation). This
+/// is a SEPARATE TCC grant from Screen Recording and Accessibility, and as a
+/// menu-bar agent the consent prompt is easy to miss — a denied or pending
+/// grant silently disables DOM mode, so the state is logged rather than
+/// inferred.
+enum BrowserRuntimePermission {
+  static func describe() -> String {
+    var target = AEAddressDesc()
+    let bundleID = "company.thebrowser.Browser"
+    var status: OSStatus = -1
+    bundleID.withCString { pointer in
+      status = OSStatus(AECreateDesc(
+        typeApplicationBundleID,
+        pointer,
+        strlen(pointer),
+        &target
+      ))
+    }
+    guard status == noErr else { return "unknown" }
+    defer { AEDisposeDesc(&target) }
+    // askUserIfNeeded false: never prompt from a background poll.
+    let permission = AEDeterminePermissionToAutomateTarget(
+      &target, typeWildCard, typeWildCard, false
+    )
+    switch permission {
+    case noErr: return "granted"
+    case OSStatus(errAEEventNotPermitted): return "DENIED"
+    case OSStatus(procNotFound): return "target-not-running"
+    case -1744: return "not-yet-asked"
+    default: return "status\(permission)"
+    }
+  }
+}
+
 // MARK: - BrowserRuntime
 
 /// Injects the in-page runtime through JXA. Chromium's AppleScript `execute`
@@ -558,6 +594,20 @@ private enum BrowserRuntime {
       try process.run()
     } catch {
       Log.capture.error("DOM mode: osascript launch failed: \(error.localizedDescription, privacy: .public)")
+      return nil
+    }
+    // A blocking read here is how DOM mode could hang forever: if macOS is
+    // showing an Automation consent prompt, osascript simply never returns.
+    // Bound it, kill it, and say so.
+    let deadline = Date().addingTimeInterval(4)
+    while process.isRunning, Date() < deadline {
+      usleep(20_000)
+    }
+    if process.isRunning {
+      process.terminate()
+      Log.capture.error(
+        "DOM mode: osascript timed out after 4s for \(appName, privacy: .public) — Automation consent may be pending; falling back to the overlay"
+      )
       return nil
     }
     let data = stdout.fileHandleForReading.readDataToEndOfFile()

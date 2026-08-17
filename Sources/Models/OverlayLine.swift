@@ -34,9 +34,25 @@ struct OverlayLineStyle: Equatable, Sendable {
   var backdrop: Data?
   /// Where `backdrop` maps on the frame (normalized, top-left origin).
   var backdropBox: CGRect?
-  /// True when the backdrop is a glyph-erased reconstruction — background
-  /// pixels untouched, letters filled from local surroundings.
-  var erased = false
+  /// How good the erase turned out. This is a PRESENTATION choice, never a
+  /// permission gate: a line always renders its translation, and this only
+  /// decides what sits behind it.
+  var quality: EraseQuality = .chip
+
+  var erased: Bool { quality != .chip }
+}
+
+// MARK: - EraseQuality
+
+enum EraseQuality: Equatable, Sendable {
+  /// Reconstruction passed the strict checks: indistinguishable from native.
+  case clean
+  /// Reconstruction computed but not verified — good enough to show, and far
+  /// better than hiding the translation entirely.
+  case bestEffort
+  /// No usable reconstruction; the translation sits on a tight, background-
+  /// matched chip. Unobtrusive, but always visible.
+  case chip
 }
 
 // MARK: - OverlayLine

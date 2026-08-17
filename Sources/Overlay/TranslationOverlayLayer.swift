@@ -66,7 +66,7 @@ struct TranslationOverlayLayer: View {
       {
         let w = max(1, bbox.width * size.width)
         let h = max(1, bbox.height * size.height)
-        if style.erased {
+        if style.quality != .chip {
           // Content-aware reconstruction: background pixels are untouched
           // captures, glyphs already filled — composite as-is, 1px feather
           // at the border only.
@@ -177,11 +177,22 @@ struct TranslationOverlayLayer: View {
   @ViewBuilder
   private func background(for line: OverlayLine, cornerRadius: CGFloat, label: some View) -> some View {
     if let style = line.style {
-      // Native look: the blurred backdrop (drawn in the layer below) already
-      // dissolved the original glyphs, so the text needs no box of its own —
-      // just the sampled glyph color. No chip, no boundary.
-      label
-        .foregroundStyle(Color(red: style.text.red, green: style.text.green, blue: style.text.blue))
+      let textColor = Color(red: style.text.red, green: style.text.green, blue: style.text.blue)
+      if style.quality == .chip {
+        // Last tier: no usable reconstruction, so the translation sits on a
+        // tight chip painted the sampled background colour. Unobtrusive, and
+        // crucially VISIBLE — never nothing.
+        label
+          .foregroundStyle(textColor)
+          .background(
+            Color(red: style.background.red, green: style.background.green, blue: style.background.blue),
+            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+          )
+      } else {
+        // The reconstruction below already removed the original glyphs, so the
+        // text needs no box of its own.
+        label.foregroundStyle(textColor)
+      }
     } else if glass {
       label
         .foregroundStyle(line.translated == nil ? .secondary : .primary)

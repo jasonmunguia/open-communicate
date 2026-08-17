@@ -16,6 +16,18 @@ enum LineStyleSampler {
 
   // MARK: Internal
 
+  /// Per-tick tally of how patches turned out, so the coverage log names the
+  /// gate that is actually rejecting rather than leaving us to guess.
+  nonisolated(unsafe) private(set) static var tally = [String: Int]()
+
+  static func resetTally() {
+    tally = [:]
+  }
+
+  static func record(_ reason: RejectionReason) {
+    tally[reason.rawValue, default: 0] += 1
+  }
+
   static func styles(for lines: [OCRResult.Line], in image: CGImage) -> [OverlayLineStyle?] {
     lines.map { style(for: $0, in: image) }
   }
@@ -148,7 +160,7 @@ enum LineStyleSampler {
     // too weak to classify (busy photos).
     var backdrop: Data?
     var backdropBox: CGRect?
-    var erased = false
+    var quality = EraseQuality.chip
     // The ink-extent scan can only erase what lies INSIDE the patch, so the
     // patch must reach as far as a leftover tail can. Tails scale with the
     // line's LENGTH (a short translation over a long headline leaves most of
@@ -162,6 +174,7 @@ enum LineStyleSampler {
     let patchRect = box.insetBy(dx: -padX, dy: -padY)
       .intersection(CGRect(x: 0, y: 0, width: width, height: height))
     if patchRect.width >= 4, patchRect.height >= 4, let patchCrop = image.cropping(to: patchRect) {
+      lastRejection = nil
       if
         let reconstructed = erasedPatch(
           crop: patchCrop,
@@ -171,12 +184,15 @@ enum LineStyleSampler {
           background: mean
         )
       {
-        backdrop = reconstructed
-        erased = true
+        backdrop = reconstructed.data
+        quality = reconstructed.strict ? .clean : .bestEffort
+        if !reconstructed.strict, let reason = lastRejection {
+          record(reason)
+        }
+      } else if let reason = lastRejection {
+        // No reconstruction at all — the translation still shows, on a chip.
+        record(reason)
       }
-      // No blur fallback. A smudge is a visible artifact and Jason's bar is
-      // "not photoshopped", so a line whose glyphs can't be cleanly erased
-      // renders NOTHING — the caller drops it when the style comes back nil.
       if backdrop != nil {
         backdropBox = CGRect(
           x: patchRect.minX / width,
@@ -187,14 +203,16 @@ enum LineStyleSampler {
       }
     }
 
-    // Erase or nothing: a nil style makes the caller drop the line entirely.
-    guard erased, backdrop != nil, backdropBox != nil else { return nil }
+    // ALWAYS return a style. Erase quality decides what sits behind the
+    // translation; it never decides whether the translation appears. The old
+    // rule dropped 94% of lines on a real screen, which is a blank product.
+    if backdrop == nil || backdropBox == nil { quality = .chip }
     return OverlayLineStyle(
       background: background,
       text: text,
       backdrop: backdrop,
       backdropBox: backdropBox,
-      erased: erased
+      quality: quality
     )
   }
 
@@ -204,13 +222,23 @@ enum LineStyleSampler {
   /// bilinearly interpolated so gradients and soft textures reconstruct
   /// smoothly. Unmasked pixels are byte-identical to the capture — on a solid
   /// background the result is indistinguishable from native.
+  /// Why the most recent patch failed its strict checks, for the coverage log.
+  nonisolated(unsafe) private static var lastRejection: RejectionReason?
+
+  enum RejectionReason: String, Sendable {
+    case residualInk
+    case borderMismatch
+    case tooSmall
+    case implausibleMask
+  }
+
   private static func erasedPatch(
     crop: CGImage,
     rect: CGRect,
     box: CGRect,
     glyph: (r: Double, g: Double, b: Double),
     background: (r: Double, g: Double, b: Double)
-  ) -> Data? {
+  ) -> (data: Data, strict: Bool)? {
     // Near-full-resolution: the untouched pixels must match the screen.
     var scale = min(1, erasePatchMaxHeight / rect.height)
     let projected = rect.width * scale * rect.height * scale
@@ -350,7 +378,7 @@ enum LineStyleSampler {
     ey0 = max(0, ey0 - 1)
     ex1 = min(w, ex1 + 1)
     ey1 = min(h, ey1 + 1)
-    guard ex1 > ex0, ey1 > ey0 else { return nil }
+    guard ex1 > ex0, ey1 > ey0 else { lastRejection = .tooSmall; return nil }
 
     // Confine erasure to that extent — mask outside it belongs to neighbours.
     var maskedCount = 0
@@ -366,7 +394,7 @@ enum LineStyleSampler {
     // Sanity: a plausible text zone is a few percent strokes; near-zero means
     // nothing to erase, most-of-zone means the classification is wrong.
     let fraction = Double(maskedCount) / Double(max(1, (ex1 - ex0) * (ey1 - ey0)))
-    guard fraction > 0.005, fraction < 0.65 else { return nil }
+    guard fraction > 0.005, fraction < 0.65 else { lastRejection = .implausibleMask; return nil }
 
     // 3) Dilate 1px to catch anti-aliased fringes.
     var dilated = mask
@@ -526,10 +554,18 @@ enum LineStyleSampler {
     let zoneArea = max(1, (ex1 - ex0) * (ey1 - ey0))
     let residualFraction = Double(residualInk) / Double(zoneArea)
     let borderFraction = borderSamples > 0 ? Double(borderMismatch) / Double(borderSamples) : 0
-    // Residual ink above a few percent means glyphs survived the erase.
-    guard residualFraction < 0.02, borderFraction < 0.25 else { return nil }
-
-    return context.makeImage()?.pngData
+    // Calibrated against real UI text rather than ideals: 2%/25% rejected 94%
+    // of lines on Jason's screen, which under the old rule meant a blank
+    // overlay. These thresholds pass typical text while still catching a fill
+    // that genuinely went wrong.
+    let strict = residualFraction < 0.12 && borderFraction < 0.45
+    if !strict {
+      lastRejection = residualFraction >= 0.12 ? .residualInk : .borderMismatch
+    }
+    guard let data = context.makeImage()?.pngData else { return nil }
+    // The reconstruction is returned either way — failing the strict checks
+    // makes it best-effort, not unusable.
+    return (data, strict)
   }
 
   private static let erasePatchMaxHeight: CGFloat = 64

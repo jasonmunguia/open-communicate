@@ -385,9 +385,11 @@ private func readTree(pid: pid_t, bundleID: String, region: CGRect) -> AXReadRes
 
   var context = WalkContext()
   context.region = region
-  // 0.35s ceiling: in AX mode the tick runs every 0.2s, so a long walk is
-  // itself the lag. Truncating costs a few lines, not correctness.
-  context.deadline = Date().addingTimeInterval(0.35)
+  // 0.15s ceiling. Measured on Jason's screen the text stage was 1549ms per
+  // tick against a 200ms budget — three apps at 0.35s each is already over.
+  // Truncating costs a few lines at the bottom of a huge tree, not
+  // correctness, and the next tick picks them up.
+  context.deadline = Date().addingTimeInterval(0.15)
   context.readZone = region.insetBy(dx: -region.width * 0.5, dy: -region.height * 0.75)
 
   _ = visit(app, depth: 0, context: &context)
