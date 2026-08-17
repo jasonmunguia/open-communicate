@@ -726,6 +726,9 @@ struct CaptureFeature {
               // when its text or frame changed (AX mode re-reads cheaply at the
               // fast tick, and most lines are unchanged between ticks).
               var styleMemo = [StyleMemoKey: OverlayLineStyle?]()
+              var tickCount = 0
+              var lastHeartbeat = 0.0
+              var lastTickMs = 0.0
               // Whether the current target app is served by AX — drives the
               // fast tick. Sticky across skipped ticks.
               var axMode = false
@@ -736,6 +739,17 @@ struct CaptureFeature {
                 // that stalls fails and the loop moves on to the next one. An
                 // unbounded tick used to park this loop for good: no retry, no
                 // error, and isCapturing left true — the overlay just spun.
+                // Rate-limited heartbeat at .error: proves the loop is alive
+                // and, when it stops, pinpoints the tick that wedged.
+                let heartbeatNow = CFAbsoluteTimeGetCurrent()
+                if heartbeatNow - lastHeartbeat > 5 {
+                  lastHeartbeat = heartbeatNow
+                  Log.capture.error(
+                    "Capture tick #\(tickCount, privacy: .public) alive (mode \(axMode ? "AX" : "OCR", privacy: .public), \(String(format: "%.0f", lastTickMs), privacy: .public)ms last tick)"
+                  )
+                }
+                tickCount += 1
+                let tickBegan = CFAbsoluteTimeGetCurrent()
                 let result = await Result {
                   try await runCapture(
                     settings: snapshot,

@@ -71,6 +71,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   // MARK: Internal
 
   func applicationDidFinishLaunching(_: Notification) {
+    // Unconditional liveness marker at .error so it ALWAYS reaches `log show`
+    // regardless of level filtering. When this line is present but no tick
+    // heartbeats follow, the capture loop is wedged — which is exactly the
+    // state that went undiagnosed for hours.
+    Log.capture.error(
+      "SwiftyCrow launched (pid \(ProcessInfo.processInfo.processIdentifier, privacy: .public))"
+    )
+
     // Vision's document-recognition model is cold at launch and goes cold again
     // across sleep, and loading it costs ~40s of this process's own time (see
     // VisionWarmUp). Pay it here, where nobody is waiting, rather than on the
