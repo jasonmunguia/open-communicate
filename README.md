@@ -54,7 +54,7 @@ It looks like `A1B2C3D4E5` — ten characters, letters and digits.
 **5. Clone and build.** Replace `YOURTEAMID` with the ID from step 4:
 
 ```sh
-git clone https://github.com/<your-account>/open-communicate.git
+git clone https://github.com/jasonmunguia/open-communicate.git
 cd open-communicate
 
 export TUIST_DEVELOPMENT_TEAM=YOURTEAMID
