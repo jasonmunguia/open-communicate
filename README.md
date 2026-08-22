@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="branding/icon1024.png" alt="open-communicate" width="128" height="128">
+  <img src="branding/readme-hero.png" alt="open-communicate" width="128" height="128">
 </p>
 
 Built by [Jason Munguia](https://github.com/jasonmunguia) on top of the upstream project below. MPL-2.0 — free to use, fork and build on, **with credit**.
