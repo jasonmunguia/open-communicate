@@ -87,7 +87,7 @@ struct BrowserEngineStatus: Equatable, Sendable {
   var progress = 0
   var error: String?
 
-  /// The model is usable but needs Jason's one-time click to download, which
+  /// The model is usable but needs the user's one-time click to download, which
   /// injected JavaScript cannot supply — only a real user gesture can.
   var needsGesture: Bool {
     supported && !ready && (availability == "downloadable" || availability == "downloading")

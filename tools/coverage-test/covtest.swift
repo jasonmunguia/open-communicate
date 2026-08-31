@@ -28,7 +28,7 @@ func uncoveredFraction(of covered: [CoveredRegion]) -> CGFloat {
   return CGFloat(uncovered) / CGFloat(columns * rows)
 }
 
-// Jason's actual arrangement, normalized to a 1728x1117 screen.
+// a real working arrangement, normalized to a 1728x1117 screen.
 // z-order front->back: Code, WhatsApp, Arc. Arc is the AX source.
 let screenW: CGFloat = 1728, screenH: CGFloat = 1117
 func norm(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {

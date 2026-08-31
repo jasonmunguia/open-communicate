@@ -3,10 +3,9 @@ import ProjectDescription
 let bundleIdPrefix = "dev.PangMo5"
 
 let developmentTeam = Environment.developmentTeam.getString(default: "")
-// Single source of truth for the marketing version. The release workflow
-// verifies the pushed tag matches this before building.
+// Single source of truth for the marketing version.
 let appVersion = "2.9.0"
-// Build number is injected by CI (github.run_number); 1 for local builds.
+// Build number can be injected via TUIST_BUILD_NUMBER; 1 for local builds.
 let buildNumber = Environment.buildNumber.getString(default: "1")
 
 let baseSettings: SettingsDictionary = [

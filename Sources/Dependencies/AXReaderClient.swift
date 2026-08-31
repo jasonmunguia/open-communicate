@@ -385,7 +385,7 @@ private func readTree(pid: pid_t, bundleID: String, region: CGRect) -> AXReadRes
 
   var context = WalkContext()
   context.region = region
-  // 0.15s ceiling. Measured on Jason's screen the text stage was 1549ms per
+  // 0.15s ceiling. Measured on a real 14" MacBook Pro screen the text stage was 1549ms per
   // tick against a 200ms budget — three apps at 0.35s each is already over.
   // Truncating costs a few lines at the bottom of a huge tree, not
   // correctness, and the next tick picks them up.

@@ -77,7 +77,7 @@ struct MenuBarContent: View {
     }
   }
 
-  /// Jason's three working languages, pinned to the top of the popover picker
+  /// The languages this app was built around, pinned to the top of the popover picker
   /// in this order. Matched against language/script/region components because
   /// the installed list carries maximal identifiers (e.g. "en-Latn-US").
   private static let pinMatchers: [(language: String, script: String?, region: String?)] = [

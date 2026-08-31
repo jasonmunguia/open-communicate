@@ -19,6 +19,12 @@ Built on [SwiftyCrow](https://github.com/PangMo5/SwiftyCrow) by [PangMo5](https:
 
 Following this top to bottom gets you from nothing to a working app in about 30–60 minutes, most of which is waiting for downloads. If you're setting this up for someone else, everything in **Part 1** is terminal work and everything in **Part 2** is clicking.
 
+**There is no prebuilt download, on purpose.** This app reads your screen, so you (or
+someone you trust) build it from this exact source — no binary from a stranger, no
+notarization theater. If a friend builds it for you and hands you the `.app`: macOS will
+block the first open with "unidentified developer" — right-click the app → **Open** →
+**Open** once, and it runs normally from then on.
+
 ### Part 1 — Build the app
 
 **1. Check your Mac qualifies.**
@@ -65,13 +71,19 @@ git clone https://github.com/jasonmunguia/open-communicate.git
 cd open-communicate
 
 export TUIST_DEVELOPMENT_TEAM=YOURTEAMID
-mise install     # installs Tuist (version pinned in .mise.toml)
-make build       # resolves packages, generates the Xcode project, builds
+~/.local/bin/mise install                # installs Tuist (version pinned in .mise.toml)
+~/.local/bin/mise exec -- make build     # resolves packages, generates the Xcode project, builds
 ```
+
+(The `~/.local/bin/mise exec --` prefix matters on a fresh machine: the mise installer
+doesn't add itself to your PATH, and `make` calls `tuist` directly. If you've already
+activated mise in your shell, plain `make build` works too.)
 
 The first build takes 5–10 minutes (it downloads Swift packages). You're looking for `Build Succeeded` at the end.
 
-Why the Team ID matters: it makes every rebuild sign with the same certificate. Skip it and macOS treats each build as a brand-new app, re-asking for Screen Recording permission every single launch.
+The Team ID is **required** — without it the build fails with `Signing for "SwiftyCrow"
+requires a development team`. It also makes every rebuild sign with the same certificate,
+so macOS keeps your Screen Recording grant across rebuilds instead of re-asking.
 
 **6. Install and launch it:**
 

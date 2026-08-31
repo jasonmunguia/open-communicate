@@ -515,7 +515,7 @@ enum LineStyleSampler {
       }
     }
     // 5) VERIFY. Two failure modes have to be impossible, not unlikely:
-    // a patch that still shows the original (Jason must never read a
+    // a patch that still shows the original (the user must never read a
     // translation stacked on legible source text), and a patch that painted
     // something other than the background (the black rectangles). Both are
     // checked against the pixels themselves before the patch is allowed out.
@@ -555,7 +555,7 @@ enum LineStyleSampler {
     let residualFraction = Double(residualInk) / Double(zoneArea)
     let borderFraction = borderSamples > 0 ? Double(borderMismatch) / Double(borderSamples) : 0
     // Calibrated against real UI text rather than ideals: 2%/25% rejected 94%
-    // of lines on Jason's screen, which under the old rule meant a blank
+    // of lines on a real screen, which under the old rule meant a blank
     // overlay. These thresholds pass typical text while still catching a fill
     // that genuinely went wrong.
     let strict = residualFraction < 0.12 && borderFraction < 0.45

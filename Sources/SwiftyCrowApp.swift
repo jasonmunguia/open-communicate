@@ -192,7 +192,7 @@ private struct MenuBarLabel: View {
 
   var body: some View {
     // The app's own translate glyph, template-rendered so macOS tints it for
-    // light and dark menu bars. This is the item Jason actually taps, so it
+    // light and dark menu bars. This is the item the user actually taps, so it
     // carries the product mark rather than a generic SF Symbol.
     Image("MenuBarIcon")
       .renderingMode(.template)

@@ -82,7 +82,7 @@ buildServer.json
 *.certSigningRequest
 
 ### open-communicate local artifacts ###
-# Marker written by the local deploy step; machine-specific.
+# Machine-specific build marker; never commit.
 .last-built-head
 # Local backup of a previously installed build.
 original-app-backup/
