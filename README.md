@@ -218,6 +218,8 @@ swiftc -O tools/coverage-test/covtest.swift -o /tmp/covtest && /tmp/covtest   # 
 
 ## Credit and license
 
+Copyright © 2026 [Jason Munguia](https://github.com/jasonmunguia) for his original contributions to Open Communicate. [Attribution details](ATTRIBUTION.md).
+
 This is a fork of **[SwiftyCrow](https://github.com/PangMo5/SwiftyCrow)** by **[PangMo5](https://github.com/PangMo5)**, used and redistributed under the **Mozilla Public License 2.0**. Upstream is the foundation: the menu-bar app structure, the ScreenCaptureKit capture path, Vision OCR, the Apple Translation integration, the overlay window, and the TCA/Tuist project layout are all its work.
 
 Added in this fork: per-window text sourcing with accessibility-tree reading, in-page DOM translation for Chromium browsers, content-aware glyph erase, fragment merging into sentences before translation, a disk-backed translation cache, and split invalidation. [ATTRIBUTION.md](ATTRIBUTION.md) has the file-level breakdown.

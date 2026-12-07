@@ -28,6 +28,8 @@ is its work:
 
 ## What this fork adds
 
+Copyright © 2026 Jason Munguia for his original contributions to Open Communicate.
+
 New files (all MPL-2.0, consistent with the rest of the project):
 
 | File | What it does |
